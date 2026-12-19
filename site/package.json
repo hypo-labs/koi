@@ -23,7 +23,7 @@
     "@vercel/analytics": "^2.0.1",
     "@vercel/speed-insights": "^2.1.0",
     "minisearch": "^7.2.0",
-    "motion": "^14.14.0",
+    "motion": "^15.0.1",
     "nitro": "3.0.261103-rc",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",

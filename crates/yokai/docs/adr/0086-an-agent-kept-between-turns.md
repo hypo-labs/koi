@@ -60,5 +60,7 @@ built each one in full to show its title.
 - What comes from the adapter between two turns belongs to no turn and is dropped; a permission
   request then is answered `cancelled`.
 - `PromptImage.data` is `Arc<str>`, not `String`.
+- [ADR-0088](0088-an-agent-opened-ahead-of-its-first-turn.md) opens an agent ahead of its first
+  turn, so the first message does not wait either.
 - Measured in the same program, the first word of a second message came after 1.3 to 3.7 seconds
   (Claude, Codex, OpenCode, Antigravity), with no time spent opening the session.

@@ -129,6 +129,13 @@ impl KeptAgents {
         live.remove(at).map(|k| k.live)
     }
 
+    fn has(&self, agent: &str, session: &str, cwd: &Path) -> bool {
+        let live = self.live.lock().unwrap();
+        live.iter().any(|k| {
+            k.agent == agent && k.session == session && k.cwd == cwd && !k.live.jobs.is_closed()
+        })
+    }
+
     fn put(&self, kept: KeptAgent) {
         let mut live = self.live.lock().unwrap();
         live.retain(|k| !k.live.jobs.is_closed() && k.session != kept.session);
@@ -412,7 +419,7 @@ impl AgentConnector for NativeAcpConnector {
             Some(parked) => parked.wake().await,
             None => None,
         };
-        let (summary, live) = run_live_turn(live, cmd, kept.idle, req, events, true).await?;
+        let (summary, live) = run_live_turn(live, cmd, kept.idle, req, events, true, false).await?;
         if let (Some(live), Some(session)) = (live, summary.session_id.clone()) {
             kept.put(KeptAgent {
                 agent,
@@ -422,6 +429,35 @@ impl AgentConnector for NativeAcpConnector {
             });
         }
         Ok(summary)
+    }
+
+    async fn open_ahead(&self, mut req: TurnRequest) -> Option<String> {
+        let kept = self.kept.as_ref()?;
+        let cwd = canonical_repo(&req.repo).ok()?;
+        let agent = req.agent.clone();
+        // The one its session would resume is running already.
+        if let Some(session) = req.resume_session_id.as_deref() {
+            if kept.has(&agent, session, &cwd) {
+                return Some(session.to_string());
+            }
+        }
+        let cmd = resolve_agent_command(self.resolver.as_ref(), &agent).ok()?;
+        // Kept for a turn to come: the session stays open.
+        req.continuation_prompt.get_or_insert_with(String::new);
+        // Nobody follows this: what it reports is read and let go.
+        let (events, mut unread) = crate::progress_channel();
+        tokio::spawn(async move { while unread.recv().await.is_some() {} });
+        let (summary, live) = run_live_turn(None, cmd, kept.idle, req, events, true, true)
+            .await
+            .ok()?;
+        let session = summary.session_id?;
+        kept.put(KeptAgent {
+            agent,
+            session: session.clone(),
+            cwd,
+            live: live?.park(),
+        });
+        Some(session)
     }
 
     fn for_parallel(&self) -> Box<dyn AgentConnector> {
@@ -447,6 +483,8 @@ struct Job {
     token: CancelToken,
     deadline: tokio::time::Instant,
     cwd: PathBuf,
+    /// Open the session and stop there: no prompt is sent (ADR-0088).
+    ahead: bool,
     /// How the turn ended; the connection may live on after it.
     done: tokio::sync::oneshot::Sender<Result<(), AcpError>>,
 }
@@ -459,6 +497,9 @@ struct Open {
     options: Vec<SessionConfigOption>,
     modes: Vec<(String, String)>,
     auth_methods: Vec<AuthMethodInfo>,
+    /// The session holds a conversation: it was resumed, or prompted here. One
+    /// opened ahead of its first turn does not, and is sent the full prompt.
+    knows: bool,
 }
 
 /// A running adapter, and the way to hand it a turn. Dropping it lets the
@@ -613,6 +654,7 @@ impl Live {
                             token,
                             deadline,
                             cwd,
+                            ahead,
                             done,
                         } = job;
                         *current.lock().unwrap() = Some(ctx.clone());
@@ -627,6 +669,7 @@ impl Live {
                             deadline,
                             cwd,
                             &skip_stream,
+                            ahead,
                         )
                         .await;
                         // The turn is over: what comes now belongs to no turn.
@@ -682,6 +725,7 @@ async fn one_turn(
     deadline: tokio::time::Instant,
     cwd: PathBuf,
     skip_stream: &AtomicBool,
+    ahead: bool,
 ) -> Result<StopReason, AcpError> {
     let TurnRequest {
         agent: agent_name,
@@ -716,9 +760,9 @@ async fn one_turn(
                 remember_options(&mut a, &o.options);
                 drop(a);
                 c_events.emit(ProgressEvent::Notice(
-                    "the agent was kept from the last turn; nothing was started".into(),
+                    "the agent was already running; nothing was started".into(),
                 ));
-                true
+                o.knows
             }
             None => {
                 let init = handshake(conn, c_acc).await?;
@@ -750,6 +794,7 @@ async fn one_turn(
                     options,
                     modes,
                     auth_methods,
+                    knows: resumed,
                 });
                 resumed
             }
@@ -840,6 +885,14 @@ async fn one_turn(
         }
     };
 
+    if ahead {
+        // Opened for a turn to come: the agent waits with nothing said to it.
+        return Ok(StopReason::EndTurn);
+    }
+    if let Some(o) = open.as_mut() {
+        o.knows = true;
+    }
+
     let images = match resumed && continuation_prompt.is_some() {
         true => images.continuation,
         false => images.full,
@@ -905,7 +958,7 @@ async fn run_acp_turn(
     req: TurnRequest,
     events: Sender<ProgressEvent>,
 ) -> Result<TurnSummary> {
-    let (summary, _) = run_live_turn(None, cmd, Duration::ZERO, req, events, false).await?;
+    let (summary, _) = run_live_turn(None, cmd, Duration::ZERO, req, events, false, false).await?;
     Ok(summary)
 }
 
@@ -919,6 +972,7 @@ async fn run_live_turn(
     req: TurnRequest,
     events: Sender<ProgressEvent>,
     keep: bool,
+    ahead: bool,
 ) -> Result<(TurnSummary, Option<Live>)> {
     let retain_session = req.continuation_prompt.is_some();
     let posture = match req.permission {
@@ -947,6 +1001,7 @@ async fn run_live_turn(
         token: token.clone(),
         deadline,
         cwd,
+        ahead,
         done,
     };
 
@@ -4337,6 +4392,52 @@ mod tests {
                 }
             }
             assert!(gone, "the kept agent {pid} must end with its connector");
+        }
+
+        /// An agent opened ahead of its first turn is running when the turn
+        /// comes, and is sent the whole prompt, as a new session is.
+        #[tokio::test]
+        async fn an_agent_opened_ahead_takes_its_first_turn() {
+            let fake = Fake::new("ahead");
+            let conn = keeping(&fake, Duration::from_secs(60));
+            let session = conn
+                .open_ahead(fake.req(Duration::from_secs(20), None))
+                .await
+                .expect("the agent is opened and kept");
+            assert_eq!(conn.kept_agents(), 1);
+            let log = fake.log();
+            assert_eq!(count(&log, "session/new"), 1, "{log}");
+            assert_eq!(count(&log, "session/prompt"), 0, "{log}");
+            // Asked again, it is the same one.
+            let mut again = fake.req(Duration::from_secs(20), None);
+            again.resume_session_id = Some(session.clone());
+            assert_eq!(conn.open_ahead(again).await, Some(session.clone()));
+            assert_eq!(count(&fake.log(), "pid "), 1);
+
+            let (first, events) = continued(&conn, &fake, Some(&session)).await;
+            assert!(!first.is_error, "{:?}", first.error);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, ProgressEvent::SessionOpened { resumed: false, .. })),
+                "a session that was told nothing is new: {events:?}"
+            );
+            let (_, events) = continued(&conn, &fake, Some(&session)).await;
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, ProgressEvent::SessionOpened { resumed: true, .. })));
+            let log = fake.log();
+            assert_eq!(count(&log, "pid "), 1, "{log}");
+            assert_eq!(count(&log, "session/prompt"), 2, "{log}");
+
+            // A connector that keeps no agents opens none.
+            let plain = NativeAcpConnector::new(Arc::new(crate::FixedLaunches::default()));
+            assert_eq!(
+                plain
+                    .open_ahead(fake.req(Duration::from_secs(20), None))
+                    .await,
+                None
+            );
         }
 
         /// A kept agent is for its own session only.

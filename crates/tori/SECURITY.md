@@ -172,7 +172,10 @@ ends as at the end of a turn when it has waited that long, when another takes it
 when the connector and its clones are dropped. During a turn nothing changes: dropping the turn
 kills the adapter at once, and each turn has its own posture, budget and cancel. Between two
 turns the adapter's events belong to no turn: they are dropped, and a permission request is
-answered `cancelled`. `native_acp::tests::fake`:
+answered `cancelled`. A caller can also have an agent opened ahead of its first turn
+(`open_ahead`, ADR-0088): it is started and its session opened, nothing is sent to it, and it
+is kept under the same bounds. `native_acp::tests::fake`:
+`an_agent_opened_ahead_takes_its_first_turn`,
 `a_kept_agent_takes_the_next_turn_of_its_session`, `another_session_starts_its_own_agent`,
 `a_kept_agent_goes_when_it_has_waited_long_enough`, `what_is_kept_is_bounded`,
 `dropping_the_turn_still_kills_the_agent_at_once`; `architecture.rs`:

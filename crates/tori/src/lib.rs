@@ -322,6 +322,15 @@ pub trait AgentConnector: Send + Sync {
         events: Sender<ProgressEvent>,
     ) -> Result<TurnSummary>;
 
+    /// Start the agent for `req` ahead of its turn and keep it, with its session
+    /// open and nothing sent: the turn then waits for no start (ADR-0088). Gives
+    /// the session to resume in that turn; `None` when this connector keeps no
+    /// agents, or the agent did not start (the turn itself will say why). The
+    /// prompt of `req` is not used.
+    async fn open_ahead(&self, _req: TurnRequest) -> Option<String> {
+        None
+    }
+
     /// Independent connector that does not share an ACP pipe with an in-flight `run_turn`.
     fn for_parallel(&self) -> Box<dyn AgentConnector>;
 }

@@ -241,8 +241,12 @@ Unless a path is given, a `module::tests::name` test lives in `crates/tori/src/`
   `native_acp::tests::approve_reads_allows_read_denies_edit`.
 - **A confined agent is never started loose.** A chat that asked for the macOS sandbox
   (`yokai::chat::confine`, ADR-0085) starts the agent under `sandbox-exec` or not at all.
+  There it reads only what it is given, writes only its own state and a temporary folder of
+  its own, and cannot change the settings that decide what it runs (ADR-0087). A new agent
+  gets its state and settings named in `confine.rs` before it is offered to a confined chat.
   `crates/yokai/src/chat/confine.rs`: `a_confined_agent_starts_inside_the_sandbox_or_not_at_all`,
-  `it_writes_only_its_own_state_and_reads_nothing_private`.
+  `it_writes_only_its_own_state_and_reads_only_what_it_is_given`,
+  `the_rules_of_every_agent_fit_in_a_launch`.
 - **No trace-level `tracing` subscriber** in any crate. The ACP SDK (5.x) logs
   every JSON-RPC message at `trace`; it masks only MCP `env` and header values, so
   prompts, file contents and tool output would land in the log.

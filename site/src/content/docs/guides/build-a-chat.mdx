@@ -42,7 +42,10 @@ anyhow = "1"
 Two objects, made once: a resolver that knows how to start each agent by name, and a connector that runs turns with it.
 
 ```rust
-let limits = Limits::from_env().context("no home folder")?;
+// Your program's data folder, and in it the folder the agent works in.
+let room = data.join("room");
+std::fs::create_dir_all(&room)?;
+let limits = Limits::from_env().context("no home folder")?.writable(&room);
 let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
 let connector = tori::NativeAcpConnector::new(resolver.clone())
     .keeping_agents(Duration::from_secs(300));
@@ -50,7 +53,7 @@ let connector = tori::NativeAcpConnector::new(resolver.clone())
 
 `keeping_agents` keeps the agent running for that long after an answer, so the next message does not wait for it to start again. Make the connector once and run every turn on the same Tokio runtime: an agent that is kept lives there, and goes when the connector is dropped.
 
-`RegistryResolver::from_env()` finds agents the way `yokai` does. `Confined` wraps it so every agent starts inside a sandbox; step 5 says why. Without it, pass `Arc::new(RegistryResolver::from_env())`.
+`RegistryResolver::from_env()` finds agents the way `yokai` does. `Confined` wraps it so every agent starts inside a sandbox, where it reads little but `room`, the folder the conversations are in; step 5 says why. Without it, pass `Arc::new(RegistryResolver::from_env())`.
 
 A program opened from the Finder or a launcher has almost no `PATH`, so it finds no agent there. Read the `PATH` of the person's login shell once and use `RegistryResolver::with(Some(path), koi_shared::acp_agents::agents_dir())` (`koi-shared` is a third crate of the same repository).
 
@@ -195,7 +198,7 @@ Three rules keep this safe. Give the agent no command that destroys what the per
 `Role::Read` denies an agent that asks before it writes. Some agents never ask. In a repository run by `yokai`, Git and the gate catch that. Beside a person's own files nothing does, so start the agent confined:
 
 ```rust
-let limits = Limits::from_env().context("no home folder")?;
+let limits = Limits::from_env().context("no home folder")?.writable(&room);
 let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
 ```
 
@@ -203,11 +206,13 @@ A confined agent, and every program it starts, runs in the macOS sandbox:
 
 | It can | It cannot |
 | --- | --- |
-| Read most of the disk | Read `Documents`, `Desktop`, `Downloads`, `Pictures`, mail, messages, `.ssh`, `.aws` and the like |
-| Write its own state (sign-in, sessions) and temporary files | Write anywhere else |
+| Read the system, its own state, the tools it runs with, and the folders you name | Read the rest of the home folder, or another agent's state and sign-in |
+| Write its own state (sign-in, sessions), a temporary folder of its own, and the folders you name | Write anywhere else, or change its own settings and hooks |
 | Use the network, which it needs to reach its model | Open or drive other applications |
 
-`Limits::writable(path)` gives it one more folder to write in, for a program that wants files from the agent. `Limits::hidden(path)` closes one more, such as your program's own data. A hidden folder wins over a writable one.
+Name the folder the conversation is in, or the agent reads none of your program's files: `Limits::readable(path)` lets it read there, `Limits::writable(path)` read and write. `Limits::hidden(path)` closes a folder whatever else is allowed, as `Documents`, `Desktop`, `.ssh` and the like always are. `Limits::reading_widely()` lets the agent read everything that is not hidden, for a program whose agent must look around the machine. `resolver.room()` is the agents' temporary folder, a place for a file you want one to read.
+
+Three things stay open: the network, the login keychain where agents keep their sign-in, and Claude's own `~/.claude.json`. The sandbox holds an agent that wanders or is misled by what it reads; it is not proof against one built to get out.
 
 On a system without this sandbox a confined agent is not started: the turn fails with a message that says so. `confine::available()` tells you beforehand, so you can leave the chat out or explain.
 
@@ -255,7 +260,7 @@ Fill the `Menu` with the other agents and models you offer and the remedies name
 A `Chat` writes no file. A `Store` keeps any number of them in a folder you choose, one file each, private to the person:
 
 ```rust
-let store = Store::open(room.join("list-chat-example"))?;
+let store = Store::open(data.join("chats"))?;
 let mut kept = store.add(chat)?;       // a new conversation, with an id and a title
 // …after every turn:
 store.save(&mut kept)?;

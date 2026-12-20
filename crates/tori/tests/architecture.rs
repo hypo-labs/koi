@@ -692,6 +692,12 @@ fn progress_buffers_are_bounded() {
             tori::PROMPT_IMAGES * tori::PROMPT_IMAGE_BYTES <= 64 * 1024 * 1024,
             "the pictures of one prompt grew past 64 MiB"
         );
+        // Adapters kept between turns (ADR-0086).
+        assert!(tori::KEPT_AGENTS <= 8, "kept adapters grew past 8");
+        assert!(
+            tori::KEEP_IDLE_MAX.as_secs() <= 60 * 60,
+            "an adapter may wait more than an hour for its next turn"
+        );
     }
     // A huge diff is cut to its caps with the cut flagged (bounded at run time too).
     let huge = "line\n".repeat(100_000);

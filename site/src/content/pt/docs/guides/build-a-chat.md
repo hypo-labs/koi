@@ -41,8 +41,11 @@ Dois objetos, criados uma vez: um resolvedor que sabe iniciar cada agente pelo n
 ```rust
 let limits = Limits::from_env().context("no home folder")?;
 let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
-let connector = tori::NativeAcpConnector::new(resolver.clone());
+let connector = tori::NativeAcpConnector::new(resolver.clone())
+    .keeping_agents(Duration::from_secs(300));
 ```
+
+`keeping_agents` mantém o agente em execução por esse tempo depois de uma resposta, para que a próxima mensagem não espere ele iniciar de novo. Crie o conector uma vez e execute todos os turnos no mesmo runtime do Tokio: um agente mantido vive ali, e sai quando o conector é descartado.
 
 `RegistryResolver::from_env()` acha os agentes como o `yokai` acha. `Confined` o envolve para que todo agente inicie dentro de um sandbox; o passo 5 diz por quê. Sem ele, passe `Arc::new(RegistryResolver::from_env())`.
 
@@ -150,16 +153,17 @@ const TAKES: &str = r#"The lines this program takes:
 {"remove":2}                removes item 2"#;
 ```
 
-**Execute cada linha.** `commands.part(text, over)` separa uma resposta: `said` é o que a pessoa deve ler, sem o bloco, e `lines` são os comandos. Ele lê uma resposta ainda em escrita (`over` falso), deixando de fora uma última linha que pode estar pela metade. Um `Hand` executa cada linha uma vez, não importa quantas vezes você o chame com a lista crescendo:
+**Execute cada linha.** Um leitor separa uma resposta enquanto ela é escrita: `said` é o que a pessoa deve ler, sem o bloco, e `lines` são os comandos. Dê a ele a resposta até agora a cada vez; ele lê só o que é novo, e deixa de fora uma última linha que pode estar pela metade (`over` falso). Um `Hand` executa cada linha uma vez, não importa quantas vezes você o chame com a lista crescendo:
 
 ```rust
 let mut hand = Hand::new();
+let mut reader = commands.reader();
 // …dentro da closure do passo 3, a cada mudança em uma `Entry::Agent`:
-let parted = commands.part(&thread.last_answer(), false);
+let parted = reader.read(&thread.last_answer(), false);
 hand.take(&parted.lines, |line| list.carry_out(line));
 ```
 
-Depois do turno, chame os dois mais uma vez com a resposta inteira e `over` verdadeiro, para a última linha não se perder.
+Depois do turno, separe a resposta inteira mais uma vez com `commands.part(&text, true)` e entregue as linhas, para a última linha não se perder.
 
 **Confira cada campo.** Uma linha é um pedido de um modelo de linguagem, nunca uma ordem. A sua função recebe um objeto JSON e retorna `Err(motivo)` para tudo o que não vai fazer:
 
@@ -254,7 +258,7 @@ let mut kept = store.add(chat)?;       // uma conversa nova, com id e título
 store.save(&mut kept)?;
 ```
 
-`store.list()` devolve todas, as em uso primeiro e a mais recente em cima; `archive`, `rename` e `delete` fazem o que dizem. O título é o começo da primeira mensagem da pessoa até ela dar outro. Ponha a pasta onde o seu programa guarda os próprios dados, nunca dentro de um repositório: uma conversa guarda tudo o que foi dito, com saída de ferramentas e diffs.
+`store.list()` devolve todas, as em uso primeiro e a mais recente em cima; `store.titles()` devolve a mesma lista sem as conversas em si, que é o que uma lista na tela precisa; `archive`, `rename` e `delete` fazem o que dizem. O título é o começo da primeira mensagem da pessoa até ela dar outro. Ponha a pasta onde o seu programa guarda os próprios dados, nunca dentro de um repositório: uma conversa guarda tudo o que foi dito, com saída de ferramentas e diffs.
 
 `Running` deixa várias conversas serem respondidas ao mesmo tempo, cada uma com um turno por vez. Ele entrega o token que para o turno:
 
@@ -274,4 +278,4 @@ running.end(kept.id);
 - **Não tira segredos da conversa.** O que o agente imprime, a pessoa vê, e o store guarda.
 - **Não envia áudio nem arquivos, só texto e imagens.**
 
-As decisões por trás de tudo isso são a [ADR-0084](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0084-chat-a-conversation-over-tori.md), o chat, e a [ADR-0085](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0085-a-chat-for-other-programs.md), as peças para outros programas. [Segurança e privacidade](/docs/koi/security) diz o que o koi faz com o que o agente diz.
+As decisões por trás de tudo isso são a [ADR-0084](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0084-chat-a-conversation-over-tori.md), o chat, a [ADR-0085](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0085-a-chat-for-other-programs.md), as peças para outros programas, e a [ADR-0086](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0086-an-agent-kept-between-turns.md), o agente mantido entre turnos. [Segurança e privacidade](/docs/koi/security) diz o que o koi faz com o que o agente diz.

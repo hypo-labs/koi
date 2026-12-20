@@ -101,7 +101,10 @@ async fn main() -> Result<()> {
         bail!("this example confines its agent, which needs macOS");
     }
     let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
-    let connector = tori::NativeAcpConnector::new(resolver.clone());
+    // The agent is kept running between turns, so only the first turn waits
+    // for it to start.
+    let connector = tori::NativeAcpConnector::new(resolver.clone())
+        .keeping_agents(std::time::Duration::from_secs(300));
     let room = std::env::temp_dir();
 
     if args.first().is_some_and(|a| a == "--models") {
@@ -174,6 +177,7 @@ async fn main() -> Result<()> {
             .begin(kept.id)
             .context("this conversation is at work")?;
         let mut hand = Hand::new();
+        let mut reader = commands.reader();
         let mut printed = 0;
         let reply = kept
             .chat
@@ -188,7 +192,7 @@ async fn main() -> Result<()> {
                     };
                     match &thread.entries()[ix] {
                         Entry::Agent { .. } => {
-                            let parted = commands.part(&thread.last_answer(), false);
+                            let parted = reader.read(&thread.last_answer(), false);
                             hand.take(&parted.lines, |line| list.carry_out(line));
                             if let Some(new) = parted.said.get(printed..) {
                                 print!("{new}");

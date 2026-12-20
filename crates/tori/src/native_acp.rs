@@ -93,12 +93,81 @@ type MetaMap = serde_json::Map<String, serde_json::Value>;
 #[derive(Clone)]
 pub struct NativeAcpConnector {
     resolver: Arc<dyn ResolveAgent>,
+    /// Adapters kept between turns; `None` starts one for each turn.
+    kept: Option<Arc<KeptAgents>>,
+}
+
+/// Most adapters kept running between turns by one connector. One more lets
+/// the one kept longest go.
+pub const KEPT_AGENTS: usize = 4;
+/// The longest an adapter is kept waiting for its next turn.
+pub const KEEP_IDLE_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// The adapters a connector keeps running between turns (ADR-0086): each with
+/// the agent, session and folder of its last turn. One is used again only for
+/// a turn that resumes that session, for that agent, in that folder.
+struct KeptAgents {
+    idle: Duration,
+    live: Mutex<VecDeque<KeptAgent>>,
+}
+
+struct KeptAgent {
+    agent: String,
+    session: String,
+    cwd: PathBuf,
+    live: Parked,
+}
+
+impl KeptAgents {
+    fn take(&self, agent: &str, session: &str, cwd: &Path) -> Option<Parked> {
+        let mut live = self.live.lock().unwrap();
+        // One that stopped waiting is of no use to any turn.
+        live.retain(|k| !k.live.jobs.is_closed());
+        let at = live
+            .iter()
+            .position(|k| k.agent == agent && k.session == session && k.cwd == cwd)?;
+        live.remove(at).map(|k| k.live)
+    }
+
+    fn put(&self, kept: KeptAgent) {
+        let mut live = self.live.lock().unwrap();
+        live.retain(|k| !k.live.jobs.is_closed() && k.session != kept.session);
+        live.push_back(kept);
+        while live.len() > KEPT_AGENTS {
+            live.pop_front();
+        }
+    }
 }
 
 impl NativeAcpConnector {
-    /// A connector that asks `resolver` how to start each agent.
+    /// A connector that asks `resolver` how to start each agent, and starts
+    /// one for each turn.
     pub fn new(resolver: Arc<dyn ResolveAgent>) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            kept: None,
+        }
+    }
+
+    /// Keep an agent running after a turn that will be continued, for up to
+    /// `idle` (at most [`KEEP_IDLE_MAX`]), so the next turn of that session
+    /// starts nothing. At most [`KEPT_AGENTS`] are kept. They end when the
+    /// connector and its clones are dropped, or with the runtime (ADR-0086).
+    pub fn keeping_agents(mut self, idle: Duration) -> Self {
+        self.kept = Some(Arc::new(KeptAgents {
+            idle: idle.min(KEEP_IDLE_MAX),
+            live: Mutex::new(VecDeque::new()),
+        }));
+        self
+    }
+
+    /// How many agents are kept running now.
+    pub fn kept_agents(&self) -> usize {
+        self.kept.as_ref().map_or(0, |k| {
+            let mut live = k.live.lock().unwrap();
+            live.retain(|k| !k.live.jobs.is_closed());
+            live.len()
+        })
     }
 }
 
@@ -330,7 +399,29 @@ impl AgentConnector for NativeAcpConnector {
                 });
             }
         };
-        run_acp_turn(cmd, req, events).await
+        let Some(kept) = self.kept.as_ref() else {
+            return run_acp_turn(cmd, req, events).await;
+        };
+        let cwd = canonical_repo(&req.repo)?;
+        let agent = req.agent.clone();
+        let parked = req
+            .resume_session_id
+            .as_deref()
+            .and_then(|session| kept.take(&agent, session, &cwd));
+        let live = match parked {
+            Some(parked) => parked.wake().await,
+            None => None,
+        };
+        let (summary, live) = run_live_turn(live, cmd, kept.idle, req, events, true).await?;
+        if let (Some(live), Some(session)) = (live, summary.session_id.clone()) {
+            kept.put(KeptAgent {
+                agent,
+                session,
+                cwd,
+                live: live.park(),
+            });
+        }
+        Ok(summary)
     }
 
     fn for_parallel(&self) -> Box<dyn AgentConnector> {
@@ -338,271 +429,581 @@ impl AgentConnector for NativeAcpConnector {
     }
 }
 
-/// Run one turn against an already-resolved adapter recipe. The connector's
-/// body; tests drive it with a fake agent.
-async fn run_acp_turn(
-    cmd: AcpAgent,
+/// What a connection's handlers read for the turn that is running. A kept
+/// connection serves one turn after another, each with its own (ADR-0086).
+#[derive(Clone)]
+struct Ctx {
+    events: ProgressEmitter,
+    acc: Arc<Mutex<Acc>>,
+    posture: Posture,
+}
+
+/// One turn handed to a connection.
+struct Job {
     req: TurnRequest,
-    events: Sender<ProgressEvent>,
-) -> Result<TurnSummary> {
+    ctx: Ctx,
+    /// Lifecycle events go straight to the caller, never dropped under backpressure.
+    lifecycle: Sender<ProgressEvent>,
+    token: CancelToken,
+    deadline: tokio::time::Instant,
+    cwd: PathBuf,
+    /// How the turn ended; the connection may live on after it.
+    done: tokio::sync::oneshot::Sender<Result<(), AcpError>>,
+}
+
+/// What a connection remembers about its open session, for the turns after the first.
+struct Open {
+    sid: SessionId,
+    can_close: bool,
+    sees_images: bool,
+    options: Vec<SessionConfigOption>,
+    modes: Vec<(String, String)>,
+    auth_methods: Vec<AuthMethodInfo>,
+}
+
+/// A running adapter, and the way to hand it a turn. Dropping it lets the
+/// adapter end by itself: the connection sees there is no next turn, closes
+/// the session when that is due, and the SDK shuts the process down.
+struct Live {
+    jobs: tokio::sync::mpsc::Sender<Job>,
+    /// The connection, and the adapter child with it. Whoever holds it polls
+    /// it; dropping it kills the adapter's process group at once.
+    conn: Connection,
+    stderr: StderrBuf,
+}
+
+type Connection = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AcpError>> + Send>>;
+
+/// A [`Live`] adapter between two turns. A task polls its connection, so the
+/// adapter is read from and its wait for the next turn runs out; the task
+/// gives the connection back when asked. Dropping this lets the adapter end by
+/// itself, as dropping the last sender of turns does.
+struct Parked {
+    jobs: tokio::sync::mpsc::Sender<Job>,
+    back: tokio::sync::oneshot::Sender<()>,
+    sitter: tokio::task::JoinHandle<Option<Connection>>,
+    stderr: StderrBuf,
+}
+
+impl Live {
+    fn park(self) -> Parked {
+        let Live {
+            jobs,
+            mut conn,
+            stderr,
+        } = self;
+        let (back, mut asked) = tokio::sync::oneshot::channel::<()>();
+        let sitter = tokio::spawn(async move {
+            tokio::select! {
+                // Asked back for a turn. A dropped asker is no ask: the
+                // connection is polled on, to its own end.
+                Ok(()) = &mut asked => Some(conn),
+                _ = &mut conn => None,
+            }
+        });
+        Parked {
+            jobs,
+            back,
+            sitter,
+            stderr,
+        }
+    }
+}
+
+impl Parked {
+    /// The adapter again, unless it ended while it waited.
+    async fn wake(self) -> Option<Live> {
+        let Parked {
+            jobs,
+            back,
+            sitter,
+            stderr,
+        } = self;
+        back.send(()).ok()?;
+        let conn = sitter.await.ok()??;
+        Some(Live { jobs, conn, stderr })
+    }
+}
+
+/// The next turn for a kept connection. It waits `idle`; then it stops
+/// taking turns, and takes only one that was already handed over.
+async fn next_job(rx: &mut tokio::sync::mpsc::Receiver<Job>, idle: Duration) -> Option<Job> {
+    tokio::select! {
+        job = rx.recv() => job,
+        _ = tokio::time::sleep(idle) => {
+            rx.close();
+            rx.recv().await
+        }
+    }
+}
+
+impl Live {
+    /// Start the adapter. It runs the turns it is handed, one at a time, until
+    /// nobody can hand it another or it has waited `idle` for one.
+    fn start(cmd: AcpAgent, idle: Duration) -> Self {
+        // Capture the adapter's stderr into a bounded buffer (latest lines, each
+        // byte-capped); surfaced only if a turn errors.
+        let (agent, stderr) = capture_stderr(cmd);
+        let (jobs, mut rx) = tokio::sync::mpsc::channel::<Job>(1);
+        let current: Arc<Mutex<Option<Ctx>>> = Arc::new(Mutex::new(None));
+        let n_current = current.clone();
+        let p_current = current.clone();
+        let skip_stream = Arc::new(AtomicBool::new(false));
+        let n_skip = skip_stream.clone();
+
+        // Drive the ACP client to completion. The connection (and the adapter
+        // child) lives inside this future: dropping it kills the adapter's
+        // process group rather than orphaning it.
+        let conn: Connection = Box::pin(async move {
+            Client
+                .v1()
+                .name("yokai")
+                .on_receive_notification(
+                    move |note: SessionNotification, _cx| {
+                        let ctx = n_current.lock().unwrap().clone();
+                        let skip = n_skip.clone();
+                        async move {
+                            if let Some(ctx) = ctx {
+                                handle_notification(
+                                    note,
+                                    &ctx.events,
+                                    &ctx.acc,
+                                    skip.load(Ordering::Relaxed),
+                                );
+                            }
+                            Ok::<(), AcpError>(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    move |req: RequestPermissionRequest,
+                          responder: Responder<RequestPermissionResponse>,
+                          _cx| {
+                        let ctx = p_current.lock().unwrap().clone();
+                        async move {
+                            let outcome = match &ctx {
+                                Some(c) if c.acc.lock().unwrap().cancel.is_none() => {
+                                    decide(&req, c.posture)
+                                }
+                                // ACP: once session/cancel is in flight, every pending
+                                // permission request is answered `cancelled`. So is
+                                // one that arrives when no turn is running.
+                                _ => RequestPermissionOutcome::Cancelled,
+                            };
+                            callback_ok(
+                                responder.respond(RequestPermissionResponse::new(outcome)),
+                                ctx.as_ref().map(|c| &c.events),
+                            )
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(agent, move |conn: ConnectionTo<Agent>| async move {
+                    let mut open: Option<Open> = None;
+                    let mut ended: Option<(StopReason, bool)> = None;
+                    let mut next = rx.recv().await;
+                    // The events of the last turn, while its caller still waits.
+                    let mut last_events = None;
+                    while let Some(job) = next.take() {
+                        let Job {
+                            req,
+                            ctx,
+                            lifecycle,
+                            token,
+                            deadline,
+                            cwd,
+                            done,
+                        } = job;
+                        *current.lock().unwrap() = Some(ctx.clone());
+                        let retain = req.continuation_prompt.is_some();
+                        let turn = one_turn(
+                            &conn,
+                            &mut open,
+                            req,
+                            &ctx,
+                            lifecycle,
+                            &token,
+                            deadline,
+                            cwd,
+                            &skip_stream,
+                        )
+                        .await;
+                        // The turn is over: what comes now belongs to no turn.
+                        *current.lock().unwrap() = None;
+                        match turn {
+                            Ok(stop) => {
+                                ended = Some((stop, retain));
+                                let _ = done.send(Ok(()));
+                            }
+                            // A turn that failed ends the connection with it.
+                            Err(e) => {
+                                let _ = done.send(Err(e.clone()));
+                                return Err(e);
+                            }
+                        }
+                        use tokio::sync::mpsc::error::TryRecvError;
+                        match rx.try_recv() {
+                            Ok(job) => next = Some(job),
+                            // Nobody can hand over another turn: the caller of
+                            // this one waits for the end, and hears of it.
+                            Err(TryRecvError::Disconnected) => last_events = Some(ctx.events),
+                            // Kept. The turn's events are let go first, so its
+                            // caller sees them end.
+                            Err(TryRecvError::Empty) => {
+                                drop(ctx);
+                                next = next_job(&mut rx, idle).await;
+                            }
+                        }
+                    }
+                    if let (Some(open), Some((stop, retain))) = (&open, &ended) {
+                        if should_close_session(open.can_close, stop, *retain) {
+                            close_session(&conn, &open.sid, last_events.as_ref()).await;
+                        }
+                    }
+                    Ok::<(), AcpError>(())
+                })
+                .await
+        });
+        Self { jobs, conn, stderr }
+    }
+}
+
+/// One turn on a connection: open the session (the first turn) or go on in the
+/// open one, set what the turn asks for, prompt, and wait for the work to end.
+#[allow(clippy::too_many_arguments)]
+async fn one_turn(
+    conn: &ConnectionTo<Agent>,
+    open: &mut Option<Open>,
+    req: TurnRequest,
+    ctx: &Ctx,
+    lifecycle: Sender<ProgressEvent>,
+    f_token: &CancelToken,
+    deadline: tokio::time::Instant,
+    cwd: PathBuf,
+    skip_stream: &AtomicBool,
+) -> Result<StopReason, AcpError> {
     let TurnRequest {
-        repo,
         agent: agent_name,
         model: want_model,
         effort: want_effort,
         session_options: want_session_options,
-        timeout,
         prompt,
-        permission,
-        live_session_path,
+        live_session_path: persist_path,
         live_session_role,
         resume_session_id,
         continuation_prompt,
-        cancel,
         keep_open,
         images,
+        ..
     } = req;
     let retain_session = continuation_prompt.is_some();
-    let posture = match permission {
-        PermissionMode::ApproveAll => Posture::ApproveAll,
-        PermissionMode::ApproveReads => Posture::ApproveReads,
-    };
-    let budget = timeout.unwrap_or(DEFAULT_TURN_TIMEOUT);
-    let deadline = tokio::time::Instant::now() + budget;
-    let token = cancel.unwrap_or_default();
-    // session/new requires an absolute cwd; never fall back to a raw path.
-    let cwd = canonical_repo(&repo)?;
+    let c_acc = &ctx.acc;
+    let c_events = &ctx.events;
 
-    // Capture the adapter's stderr into a bounded buffer (latest lines, each
-    // byte-capped); surfaced only if the run errors.
-    let (agent, stderr) = capture_stderr(cmd);
-
-    let lifecycle = events.clone();
-    let emitter = ProgressEmitter::new(events);
-    let acc = Arc::new(Mutex::new(Acc::default()));
-    let n_events = emitter.clone();
-    let n_acc = acc.clone();
-    let c_events = emitter.clone();
-    let p_events = emitter.clone();
-    let p_acc = acc.clone();
-    let c_acc = acc.clone();
-    let skip_stream = Arc::new(AtomicBool::new(false));
-    let n_skip = skip_stream.clone();
-    let persist_agent = agent_name.clone();
-    let persist_path = live_session_path.clone();
-    let f_token = token.clone();
-    let ran_agent = agent_name.clone();
-
-    // Drive the ACP client to completion. The connection (and the adapter
-    // child) lives inside this future: dropping it — a caller abort, or the
-    // hard stop below — kills the adapter's process group rather than orphaning it.
-    let connect = Client
-        .v1()
-        .name("yokai")
-        .on_receive_notification(
-            move |note: SessionNotification, _cx| {
-                let events = n_events.clone();
-                let acc = n_acc.clone();
-                let skip = n_skip.clone();
-                async move {
-                    handle_notification(note, &events, &acc, skip.load(Ordering::Relaxed));
-                    Ok::<(), AcpError>(())
-                }
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_request(
-            move |req: RequestPermissionRequest,
-                  responder: Responder<RequestPermissionResponse>,
-                  _cx| {
-                let events = p_events.clone();
-                let cancelling = p_acc.lock().unwrap().cancel.is_some();
-                async move {
-                    let outcome = if cancelling {
-                        // ACP: once session/cancel is in flight, every pending
-                        // permission request is answered `cancelled`.
-                        RequestPermissionOutcome::Cancelled
-                    } else {
-                        decide(&req, posture)
-                    };
-                    callback_ok(
-                        responder.respond(RequestPermissionResponse::new(outcome)),
-                        Some(&events),
-                    )
-                }
-            },
-            agent_client_protocol::on_receive_request!(),
-        )
-        .connect_with(agent, move |conn: ConnectionTo<Agent>| async move {
-            // Everything before the prompt. Nothing to cancel on the agent's
-            // side yet, so a cancel here just stops.
-            let setup = async {
-                let init = handshake(&conn, &c_acc).await?;
-                let can_close = init.agent_capabilities.session_capabilities.close.is_some();
-                let sees_images = init.agent_capabilities.prompt_capabilities.image;
-                let (sid, mut current_options, resumed, modes) = open_session(
-                    &conn,
+    // Everything before the prompt. Nothing to cancel on the agent's
+    // side yet, so a cancel here just stops.
+    let setup = async {
+        let resumed = match open.as_ref() {
+            // The adapter is still running from the last turn: the session is
+            // open, and it has everything said so far.
+            Some(o) => {
+                let mut a = c_acc.lock().unwrap();
+                a.initialized = true;
+                a.auth_methods = o.auth_methods.clone();
+                a.session_id = Some(o.sid.to_string());
+                a.mode_names = o.modes.clone();
+                remember_options(&mut a, &o.options);
+                drop(a);
+                c_events.emit(ProgressEvent::Notice(
+                    "the agent was kept from the last turn; nothing was started".into(),
+                ));
+                true
+            }
+            None => {
+                let init = handshake(conn, c_acc).await?;
+                let (sid, options, resumed, modes) = open_session(
+                    conn,
                     cwd,
                     &init.agent_capabilities,
                     resume_session_id.as_deref(),
-                    &skip_stream,
-                    &c_events,
+                    skip_stream,
+                    c_events,
                 )
                 .await?;
-                {
+                let auth_methods = {
                     let mut a = c_acc.lock().unwrap();
                     a.session_id = Some(sid.to_string());
-                    a.mode_names = modes;
-                    remember_options(&mut a, &current_options);
+                    a.mode_names = modes.clone();
+                    remember_options(&mut a, &options);
                     if !resumed {
                         // A failed load may have replayed usage from the old session.
                         a.tokens = None;
                         a.cost_usd = None;
                     }
-                }
-                if let Some(path) = persist_path.as_ref() {
-                    let saved = live_session::write_atomic(
-                        path,
-                        &live_session::LiveSession {
-                            session_id: sid.to_string(),
-                            agent: persist_agent.clone(),
-                            role: live_session_role.clone(),
-                        },
-                    );
-                    if retain_session {
-                        saved.map_err(|e| AcpError::new(-32603, e.to_string()))?;
-                    }
-                }
-
-                // Identity is lifecycle state: never drop it under stream backpressure.
-                let _ = lifecycle
-                    .send(ProgressEvent::SessionOpened {
-                        agent: persist_agent.clone(),
-                        session_id: sid.to_string(),
-                        resumed,
-                    })
-                    .await;
-                let replay_usage = {
-                    let a = c_acc.lock().unwrap();
-                    a.tokens.zip(a.context_size)
+                    a.auth_methods.clone()
                 };
-                if let Some((used, size)) = replay_usage {
-                    let _ = lifecycle.send(ProgressEvent::Usage { used, size }).await;
-                }
+                *open = Some(Open {
+                    sid,
+                    can_close: init.agent_capabilities.session_capabilities.close.is_some(),
+                    sees_images: init.agent_capabilities.prompt_capabilities.image,
+                    options,
+                    modes,
+                    auth_methods,
+                });
+                resumed
+            }
+        };
+        let Some(o) = open.as_mut() else {
+            return Err(AcpError::new(-32603, "no session is open"));
+        };
+        let sid = o.sid.clone();
+        if let Some(path) = persist_path.as_ref() {
+            let saved = live_session::write_atomic(
+                path,
+                &live_session::LiveSession {
+                    session_id: sid.to_string(),
+                    agent: agent_name.clone(),
+                    role: live_session_role.clone(),
+                },
+            );
+            if retain_session {
+                saved.map_err(|e| AcpError::new(-32603, e.to_string()))?;
+            }
+        }
 
-                // Report the running model, and honor model + session options
-                // *before* prompting — a value the agent can't set for an
-                // offered selector still halts; a missing ThoughtLevel for
-                // `effort` is skipped with a notice (Cursor).
-                if let Some(m) = select_config(&current_options, SessionConfigOptionCategory::Model)
-                {
-                    report_model(&m.current, m.current_context, &c_events, &c_acc);
-                }
-                if let Some(after) = set_select(
-                    &conn,
-                    &sid,
-                    &current_options,
-                    SessionConfigOptionCategory::Model,
-                    &want_model,
-                    "model",
-                    &agent_name,
-                )
-                .await?
-                {
-                    current_options = after;
-                    remember_options(&mut c_acc.lock().unwrap(), &current_options);
-                    if let Some(m) =
-                        select_config(&current_options, SessionConfigOptionCategory::Model)
-                    {
-                        report_model(&m.current, m.current_context, &c_events, &c_acc);
-                    }
-                }
-                let applied = apply_session_overrides(
-                    &conn,
-                    &sid,
-                    current_options,
-                    &want_effort,
-                    &want_session_options,
-                    &agent_name,
-                    &c_events,
-                )
-                .await?;
-                // Overrides Tori set itself are reported as Notices already; a
-                // later `config_option_update` echoing them is not a change.
-                remember_options(&mut c_acc.lock().unwrap(), &applied);
-                Ok::<_, AcpError>((sid, can_close, resumed, sees_images))
-            };
-            let (sid, can_close, resumed, sees_images) = tokio::select! {
-                r = setup => r?,
-                reason = cancel_trigger(&f_token, deadline) => {
-                    c_acc.lock().unwrap().cancel = Some(reason);
+        // Identity is lifecycle state: never drop it under stream backpressure.
+        let _ = lifecycle
+            .send(ProgressEvent::SessionOpened {
+                agent: agent_name.clone(),
+                session_id: sid.to_string(),
+                resumed,
+            })
+            .await;
+        let replay_usage = {
+            let a = c_acc.lock().unwrap();
+            a.tokens.zip(a.context_size)
+        };
+        if let Some((used, size)) = replay_usage {
+            let _ = lifecycle.send(ProgressEvent::Usage { used, size }).await;
+        }
+
+        // Report the running model, and honor model + session options
+        // *before* prompting — a value the agent can't set for an
+        // offered selector still halts; a missing ThoughtLevel for
+        // `effort` is skipped with a notice (Cursor).
+        let mut current_options = o.options.clone();
+        if let Some(m) = select_config(&current_options, SessionConfigOptionCategory::Model) {
+            report_model(&m.current, m.current_context, c_events, c_acc);
+        }
+        if let Some(after) = set_select(
+            conn,
+            &sid,
+            &current_options,
+            SessionConfigOptionCategory::Model,
+            &want_model,
+            "model",
+            &agent_name,
+        )
+        .await?
+        {
+            current_options = after;
+            remember_options(&mut c_acc.lock().unwrap(), &current_options);
+            if let Some(m) = select_config(&current_options, SessionConfigOptionCategory::Model) {
+                report_model(&m.current, m.current_context, c_events, c_acc);
+            }
+        }
+        let applied = apply_session_overrides(
+            conn,
+            &sid,
+            current_options,
+            &want_effort,
+            &want_session_options,
+            &agent_name,
+            c_events,
+        )
+        .await?;
+        // Overrides Tori set itself are reported as Notices already; a
+        // later `config_option_update` echoing them is not a change.
+        remember_options(&mut c_acc.lock().unwrap(), &applied);
+        o.options = applied;
+        Ok::<_, AcpError>((sid, o.sees_images, resumed))
+    };
+    let (sid, sees_images, resumed) = tokio::select! {
+        r = setup => r?,
+        reason = cancel_trigger(f_token, deadline) => {
+            c_acc.lock().unwrap().cancel = Some(reason);
+            return Err(AcpError::new(
+                ErrorCode::REQUEST_CANCELLED,
+                "the turn was stopped before the prompt was sent",
+            ));
+        }
+    };
+
+    let images = match resumed && continuation_prompt.is_some() {
+        true => images.continuation,
+        false => images.full,
+    };
+    let prompt = session_prompt(prompt, continuation_prompt, resumed);
+    let (blocks, left_out) = prompt_blocks(prompt, images, sees_images, &agent_name);
+    for notice in left_out {
+        c_events.emit(ProgressEvent::Notice(notice));
+    }
+    let request = conn
+        .send_request(PromptRequest::new(sid.clone(), blocks))
+        .block_task();
+    tokio::pin!(request);
+    let response = tokio::select! {
+        r = &mut request => r?,
+        reason = cancel_trigger(f_token, deadline) => {
+            // Graceful stop (ADR-0068): mark the cancel in flight first so
+            // permission requests from here on are answered `cancelled`.
+            c_acc.lock().unwrap().cancel = Some(reason);
+            c_events.emit(ProgressEvent::Notice(format!(
+                "{}: sent session/cancel; waiting up to {} for the agent to stop",
+                match reason {
+                    CancelReason::Caller => "cancel requested",
+                    CancelReason::Timeout => "turn budget spent",
+                },
+                format_duration(CANCEL_GRACE)
+            )));
+            if let Err(e) = conn.send_notification(CancelNotification::new(sid.clone())) {
+                c_events.emit(ProgressEvent::Notice(format!("session/cancel failed ({e})")));
+            }
+            match tokio::time::timeout(CANCEL_GRACE, &mut request).await {
+                Ok(r) => r?,
+                Err(_) => {
                     return Err(AcpError::new(
                         ErrorCode::REQUEST_CANCELLED,
-                        "the turn was stopped before the prompt was sent",
-                    ));
+                        format!(
+                            "the agent did not stop within {} of session/cancel",
+                            format_duration(CANCEL_GRACE)
+                        ),
+                    ))
                 }
-            };
+            }
+        }
+    };
+    let stop = stop_reason(response.stop_reason);
+    c_events.emit(ProgressEvent::Notice(stop.notice()));
+    c_acc.lock().unwrap().stop_reason = Some(stop.clone());
+    // ACP: the prompt response does not mean the children stopped
+    // (ADR-0077). Closing now would kill their work.
+    if !stop.is_error() {
+        wait_for_children(conn, &sid, c_acc, c_events, f_token, deadline).await?;
+    }
+    if let Some(hold) = keep_open.as_ref().filter(|_| stop.is_complete()) {
+        hold_open(hold, c_acc, c_events, f_token, deadline).await?;
+    }
+    Ok(stop)
+}
 
-            let images = match resumed && continuation_prompt.is_some() {
-                true => images.continuation,
-                false => images.full,
-            };
-            let prompt = session_prompt(prompt, continuation_prompt, resumed);
-            let (blocks, left_out) = prompt_blocks(prompt, images, sees_images, &agent_name);
-            for notice in left_out {
-                c_events.emit(ProgressEvent::Notice(notice));
+/// Run one turn against an already-resolved adapter recipe, and let the adapter
+/// go after it. Tests drive it with a fake agent.
+async fn run_acp_turn(
+    cmd: AcpAgent,
+    req: TurnRequest,
+    events: Sender<ProgressEvent>,
+) -> Result<TurnSummary> {
+    let (summary, _) = run_live_turn(None, cmd, Duration::ZERO, req, events, false).await?;
+    Ok(summary)
+}
+
+/// Run one turn, on the adapter `kept` from an earlier turn when it still takes
+/// one, else on a new one started from `cmd`. With `keep`, an adapter whose
+/// turn ended well comes back with the summary, for the next turn.
+async fn run_live_turn(
+    kept: Option<Live>,
+    cmd: AcpAgent,
+    idle: Duration,
+    req: TurnRequest,
+    events: Sender<ProgressEvent>,
+    keep: bool,
+) -> Result<(TurnSummary, Option<Live>)> {
+    let retain_session = req.continuation_prompt.is_some();
+    let posture = match req.permission {
+        PermissionMode::ApproveAll => Posture::ApproveAll,
+        PermissionMode::ApproveReads => Posture::ApproveReads,
+    };
+    let budget = req.timeout.unwrap_or(DEFAULT_TURN_TIMEOUT);
+    let deadline = tokio::time::Instant::now() + budget;
+    let token = req.cancel.clone().unwrap_or_default();
+    // session/new requires an absolute cwd; never fall back to a raw path.
+    let cwd = canonical_repo(&req.repo)?;
+    let live_session_path = req.live_session_path.clone();
+    let agent_name = req.agent.clone();
+
+    let emitter = ProgressEmitter::new(events.clone());
+    let acc = Arc::new(Mutex::new(Acc::default()));
+    let (done, answered) = tokio::sync::oneshot::channel();
+    let job = Job {
+        req,
+        ctx: Ctx {
+            events: emitter.clone(),
+            acc: acc.clone(),
+            posture,
+        },
+        lifecycle: events,
+        token: token.clone(),
+        deadline,
+        cwd,
+        done,
+    };
+
+    // A kept adapter that stopped taking turns hands the turn back untouched;
+    // then a new one is started, as if none had been kept.
+    let (live, job) = match kept {
+        Some(live) => match live.jobs.send(job).await {
+            Ok(()) => (live, None),
+            Err(tokio::sync::mpsc::error::SendError(job)) => (Live::start(cmd, idle), Some(job)),
+        },
+        None => (Live::start(cmd, idle), Some(job)),
+    };
+    if let Some(job) = job {
+        // A refusal here means the adapter is gone already; `answered` says so.
+        let _ = live.jobs.send(job).await;
+    }
+    let Live { jobs, conn, stderr } = live;
+    let mut jobs = Some(jobs);
+    let mut conn = Some(conn);
+    let mut answered = answered;
+
+    // The turn's answer. An adapter that is not kept is told there is no next
+    // turn, and waited for: it closes its session and winds down by itself.
+    let foreground = async {
+        if !keep {
+            jobs = None;
+        }
+        let Some(running) = conn.as_mut() else {
+            return Err(AcpError::new(-32603, "no connection"));
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = &mut answered => Some(answer),
+            ended = running.as_mut() => {
+                // It ended with this turn, or before it answered.
+                conn = None;
+                return match (answered.try_recv(), ended) {
+                    (Ok(turn), _) => turn,
+                    (Err(_), Err(e)) => Err(e),
+                    (Err(_), Ok(())) => Err(AcpError::new(
+                        -32603,
+                        "the agent's connection ended before the turn was answered",
+                    )),
+                };
             }
-            let request = conn
-                .send_request(PromptRequest::new(sid.clone(), blocks))
-                .block_task();
-            tokio::pin!(request);
-            let response = tokio::select! {
-                r = &mut request => r?,
-                reason = cancel_trigger(&f_token, deadline) => {
-                    // Graceful stop (ADR-0068): mark the cancel in flight first so
-                    // permission requests from here on are answered `cancelled`.
-                    c_acc.lock().unwrap().cancel = Some(reason);
-                    c_events.emit(ProgressEvent::Notice(format!(
-                        "{}: sent session/cancel; waiting up to {} for the agent to stop",
-                        match reason {
-                            CancelReason::Caller => "cancel requested",
-                            CancelReason::Timeout => "turn budget spent",
-                        },
-                        format_duration(CANCEL_GRACE)
-                    )));
-                    if let Err(e) = conn.send_notification(CancelNotification::new(sid.clone())) {
-                        c_events.emit(ProgressEvent::Notice(format!("session/cancel failed ({e})")));
-                    }
-                    match tokio::time::timeout(CANCEL_GRACE, &mut request).await {
-                        Ok(r) => r?,
-                        Err(_) => {
-                            return Err(AcpError::new(
-                                ErrorCode::REQUEST_CANCELLED,
-                                format!(
-                                    "the agent did not stop within {} of session/cancel",
-                                    format_duration(CANCEL_GRACE)
-                                ),
-                            ))
-                        }
-                    }
-                }
-            };
-            let stop = stop_reason(response.stop_reason);
-            c_events.emit(ProgressEvent::Notice(stop.notice()));
-            c_acc.lock().unwrap().stop_reason = Some(stop.clone());
-            // ACP: the prompt response does not mean the children stopped
-            // (ADR-0077). Closing now would kill their work.
-            if !stop.is_error() {
-                wait_for_children(&conn, &sid, &c_acc, &c_events, &f_token, deadline).await?;
-            }
-            if let Some(hold) = keep_open.as_ref().filter(|_| stop.is_complete()) {
-                hold_open(hold, &c_acc, &c_events, &f_token, deadline).await?;
-            }
-            if should_close_session(can_close, &stop, retain_session) {
-                close_session(&conn, &sid, Some(&c_events)).await;
-            }
-            Ok::<(), AcpError>(())
-        });
+        };
+        if keep && matches!(answer, Some(Ok(Ok(())))) {
+            return Ok(());
+        }
+        jobs = None;
+        let ended = running.as_mut().await;
+        conn = None;
+        match (answer, ended) {
+            (Some(Ok(turn)), _) => turn,
+            (_, ended) => ended,
+        }
+    };
 
     // Hard stop: once the turn must end, the foreground has CANCEL_GRACE to get
     // the agent's `cancelled`, and the SDK SHUTDOWN_SLACK to wind the process
@@ -613,14 +1014,16 @@ async fn run_acp_turn(
         reason
     };
     let result = tokio::select! {
-        r = connect => Some(r),
+        r = foreground => Some(r),
         reason = hard_stop => {
             acc.lock().unwrap().cancel.get_or_insert(reason);
             None
         }
     };
+    if result.is_none() {
+        conn = None;
+    }
 
-    let agent_name = ran_agent;
     let mut summary = acc.lock().unwrap().summary(agent_name.clone());
     let cancel_reason = acc.lock().unwrap().cancel;
     let failure = match &result {
@@ -652,6 +1055,20 @@ async fn run_acp_turn(
         }
         Some(Ok(())) => None,
     };
+    // Kept only after a turn that ended well, in a session that will be continued.
+    let kept = match (jobs, conn) {
+        (Some(jobs), Some(conn))
+            if keep && failure.is_none() && retain_session && summary.session_id.is_some() =>
+        {
+            Some(Live {
+                jobs,
+                conn,
+                stderr: stderr.clone(),
+            })
+        }
+        // Not kept: with nobody to hand it a turn, the adapter ends by itself.
+        _ => None,
+    };
     if let Some((kind, error)) = failure {
         let error = crate::sanitize::sanitize(&error);
         summary.is_error = true;
@@ -675,11 +1092,14 @@ async fn run_acp_turn(
     if let Some(path) = live_session_path.as_ref().filter(|_| !retain_session) {
         live_session::clear_if_finished(path, summary.is_error);
     }
-    emitter.emit(ProgressEvent::Notice("agent adapter session closed".into()));
-    // The agent is gone: give the consumer a moment to take what backpressure
-    // parked (a terminal tool-call status, the last plan) before dropping it.
+    emitter.emit(ProgressEvent::Notice(match kept {
+        Some(_) => "agent adapter kept for the next turn".into(),
+        None => "agent adapter session closed".into(),
+    }));
+    // Give the consumer a moment to take what backpressure parked (a terminal
+    // tool-call status, the last plan) before dropping it.
     emitter.settle(SETTLE_WAIT).await;
-    Ok(summary)
+    Ok((summary, kept))
 }
 
 /// The failure a stopped turn reports. Timeout keeps the "timed out" wording
@@ -1686,7 +2106,7 @@ fn prompt_blocks(
     }
     blocks.extend(
         good.into_iter()
-            .map(|i| ContentBlock::Image(ImageContent::new(i.data, i.mime_type))),
+            .map(|i| ContentBlock::Image(ImageContent::new(i.data.to_string(), i.mime_type))),
     );
     (blocks, notices)
 }
@@ -3832,6 +4252,156 @@ mod tests {
             drain.await.unwrap();
             assert!(!s.is_error, "{:?}", s.error);
             assert!(fake.log().contains("mark resolved"), "{}", fake.log());
+        }
+
+        /// A connector that keeps its agents, over the fake agent.
+        fn keeping(fake: &Fake, idle: Duration) -> NativeAcpConnector {
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-acp-agent.sh");
+            let mut launches = crate::FixedLaunches::default();
+            launches.0.insert(
+                "fake".into(),
+                crate::AgentLaunch {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        script.display().to_string(),
+                        "end-turn".into(),
+                        fake.log.display().to_string(),
+                    ],
+                    env: Default::default(),
+                },
+            );
+            NativeAcpConnector::new(Arc::new(launches)).keeping_agents(idle)
+        }
+
+        /// One turn of a conversation: every event, and the summary.
+        async fn continued(
+            conn: &NativeAcpConnector,
+            fake: &Fake,
+            session: Option<&str>,
+        ) -> (TurnSummary, Vec<ProgressEvent>) {
+            let mut req = fake.req(Duration::from_secs(20), None);
+            req.continuation_prompt = Some("and then".into());
+            req.resume_session_id = session.map(str::to_string);
+            let (tx, mut rx) = progress_channel();
+            let drain = tokio::spawn(async move {
+                let mut all = Vec::new();
+                while let Some(e) = rx.recv().await {
+                    all.push(e);
+                }
+                all
+            });
+            let s = conn.run_turn(req, tx).await.unwrap();
+            (s, drain.await.unwrap())
+        }
+
+        fn count(log: &str, start: &str) -> usize {
+            log.lines().filter(|l| l.starts_with(start)).count()
+        }
+
+        /// The next turn of a session goes to the agent that is still running:
+        /// nothing is started, nothing is opened, and the short prompt is sent.
+        /// When the connector goes, so does the agent.
+        #[tokio::test]
+        async fn a_kept_agent_takes_the_next_turn_of_its_session() {
+            let fake = Fake::new("kept");
+            let conn = keeping(&fake, Duration::from_secs(60));
+            let (first, _) = continued(&conn, &fake, None).await;
+            assert!(!first.is_error, "{:?}", first.error);
+            assert_eq!(conn.kept_agents(), 1);
+            let (second, events) = continued(&conn, &fake, first.session_id.as_deref()).await;
+            assert!(!second.is_error, "{:?}", second.error);
+            assert_eq!(second.session_id, first.session_id);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, ProgressEvent::SessionOpened { resumed: true, .. })),
+                "{events:?}"
+            );
+            let log = fake.log();
+            assert_eq!(count(&log, "pid "), 1, "{log}");
+            assert_eq!(count(&log, "initialize"), 1, "{log}");
+            assert_eq!(count(&log, "session/new"), 1, "{log}");
+            assert_eq!(count(&log, "session/prompt"), 2, "{log}");
+            assert_eq!(conn.kept_agents(), 1);
+
+            let pid = fake.pid();
+            assert!(alive(&pid));
+            drop(conn);
+            let mut gone = false;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                gone = !alive(&pid);
+                if gone {
+                    break;
+                }
+            }
+            assert!(gone, "the kept agent {pid} must end with its connector");
+        }
+
+        /// A kept agent is for its own session only.
+        #[tokio::test]
+        async fn another_session_starts_its_own_agent() {
+            let fake = Fake::new("kept-other");
+            let conn = keeping(&fake, Duration::from_secs(60));
+            let (first, _) = continued(&conn, &fake, None).await;
+            assert!(!first.is_error, "{:?}", first.error);
+            let (other, _) = continued(&conn, &fake, Some("another")).await;
+            assert!(!other.is_error, "{:?}", other.error);
+            assert_eq!(count(&fake.log(), "pid "), 2, "{}", fake.log());
+        }
+
+        /// An agent waits only so long for its next turn. A turn that comes
+        /// later starts a new one, as if none had been kept.
+        #[tokio::test]
+        async fn a_kept_agent_goes_when_it_has_waited_long_enough() {
+            let fake = Fake::new("kept-idle");
+            let conn = keeping(&fake, Duration::from_millis(200));
+            let (first, _) = continued(&conn, &fake, None).await;
+            assert!(!first.is_error, "{:?}", first.error);
+            let pid = fake.pid();
+            let mut gone = false;
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                gone = !alive(&pid);
+                if gone {
+                    break;
+                }
+            }
+            assert!(gone, "the agent {pid} must end after its wait");
+            assert_eq!(conn.kept_agents(), 0);
+            let (second, _) = continued(&conn, &fake, first.session_id.as_deref()).await;
+            assert!(!second.is_error, "{:?}", second.error);
+            assert_eq!(count(&fake.log(), "pid "), 2, "{}", fake.log());
+        }
+
+        /// Only a turn that will be continued keeps its agent, and no more
+        /// agents are kept than the bound.
+        #[tokio::test]
+        async fn what_is_kept_is_bounded() {
+            let fake = Fake::new("kept-bound");
+            let conn = keeping(&fake, Duration::from_secs(60));
+            let (tx, mut rx) = progress_channel();
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let s = conn
+                .run_turn(fake.req(Duration::from_secs(20), None), tx)
+                .await
+                .unwrap();
+            drain.await.unwrap();
+            assert!(!s.is_error, "{:?}", s.error);
+            assert_eq!(
+                conn.kept_agents(),
+                0,
+                "a turn with no next turn keeps nothing"
+            );
+
+            // The fake agent names every session `s1`: one is kept, not many.
+            for _ in 0..3 {
+                let (s, _) = continued(&conn, &fake, Some("fresh")).await;
+                assert!(!s.is_error, "{:?}", s.error);
+            }
+            assert_eq!(conn.kept_agents(), 1);
+            assert!(conn.kept_agents() <= KEPT_AGENTS);
         }
 
         /// An agent the resolver does not know is a failed turn of kind

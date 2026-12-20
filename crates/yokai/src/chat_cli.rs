@@ -233,7 +233,9 @@ async fn turn(
 
 pub(crate) async fn run(repo: PathBuf, choice: Choice, first: Option<String>) -> Result<()> {
     let interactive = std::io::stdin().is_terminal();
-    let connector = NativeAcpConnector::new(yokai::agent_launch::shared());
+    // The agent stays up between turns: only the first one waits for it to start.
+    let connector = NativeAcpConnector::new(yokai::agent_launch::shared())
+        .keeping_agents(std::time::Duration::from_secs(300));
     let mut chat = Chat::new(repo, Role::Write, choice);
     if interactive {
         eprintln!(

@@ -90,29 +90,40 @@ impl Commands {
     /// written: then a last line that may be half of one is left out, and it
     /// comes with the next call. Lines are whole JSON objects by their look
     /// only; [`Hand::take`] reads them.
+    ///
+    /// This reads all of `text` each time. For an answer that grows, a
+    /// [`Reader`] reads only what is new.
     pub fn part(&self, text: &str, over: bool) -> Parted {
-        let open = self.open();
-        let mut parted = Parted::default();
-        let mut inside = false;
-        for line in text.split_inclusive('\n') {
-            let whole = line.ends_with('\n') || over;
-            let bare = line.trim();
-            if !inside && !whole && !bare.is_empty() && open.starts_with(bare) {
-                // It may become the mark of a block: it waits.
-            } else if !inside && self.opens(bare) {
-                inside = true;
-            } else if inside && bare.starts_with("```") {
-                inside = false;
-            } else if inside {
-                if whole && bare.starts_with('{') {
-                    parted.lines.push(bare.trim_end_matches(',').to_string());
-                }
-            } else {
-                parted.said.push_str(line);
-            }
+        self.reader().read(text, over)
+    }
+
+    /// A reader for one answer as it is written.
+    pub fn reader(&self) -> Reader {
+        Reader {
+            commands: self.clone(),
+            open: self.open(),
+            read: 0,
+            inside: false,
+            parted: Parted::default(),
         }
-        parted.said = parted.said.trim().to_string();
-        parted
+    }
+
+    /// One line of an answer. `whole` is false for a last line that may grow.
+    fn line(&self, open: &str, line: &str, whole: bool, inside: &mut bool, parted: &mut Parted) {
+        let bare = line.trim();
+        if !*inside && !whole && !bare.is_empty() && open.starts_with(bare) {
+            // It may become the mark of a block: it waits.
+        } else if !*inside && self.opens(bare) {
+            *inside = true;
+        } else if *inside && bare.starts_with("```") {
+            *inside = false;
+        } else if *inside {
+            if whole && bare.starts_with('{') {
+                parted.lines.push(bare.trim_end_matches(',').to_string());
+            }
+        } else {
+            parted.said.push_str(line);
+        }
     }
 
     /// Whether a line opens this block: its mark, alone or before a space (some
@@ -120,6 +131,47 @@ impl Commands {
     fn opens(&self, bare: &str) -> bool {
         bare.strip_prefix(&self.open())
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    }
+}
+
+/// Takes one answer apart as it is written (see [`Commands::part`]). Each
+/// call is given the whole answer so far, and reads only the lines that are
+/// new since the call before: a long answer is read once, not once per piece.
+#[derive(Debug, Clone)]
+pub struct Reader {
+    commands: Commands,
+    open: String,
+    /// Bytes of the answer already read: whole lines only.
+    read: usize,
+    inside: bool,
+    parted: Parted,
+}
+
+impl Reader {
+    /// The answer so far, taken apart. `over` is false while it is still
+    /// being written. An answer that is not the one read before, grown, is
+    /// read from its start.
+    pub fn read(&mut self, text: &str, over: bool) -> Parted {
+        if text.len() < self.read || !text.is_char_boundary(self.read) {
+            *self = self.commands.reader();
+        }
+        let new = &text[self.read..];
+        let whole = new.rfind('\n').map_or(0, |at| at + 1);
+        for line in new[..whole].split_inclusive('\n') {
+            self.commands
+                .line(&self.open, line, true, &mut self.inside, &mut self.parted);
+        }
+        self.read += whole;
+        // The last line may be half of one: it is looked at, and read again.
+        let mut parted = self.parted.clone();
+        let mut inside = self.inside;
+        let rest = &new[whole..];
+        if !rest.is_empty() {
+            self.commands
+                .line(&self.open, rest, over, &mut inside, &mut parted);
+        }
+        parted.said = parted.said.trim().to_string();
+        parted
     }
 }
 
@@ -265,6 +317,28 @@ mod tests {
             );
             assert!(!parted.said.contains("```c"), "at {end}: {:?}", parted.said);
             assert!(!parted.said.contains("add"), "at {end}: {:?}", parted.said);
+        }
+    }
+
+    #[test]
+    fn a_reader_gives_what_parting_the_whole_answer_gives() {
+        for step in [1, 3, 7, 64] {
+            let mut reader = canvas().reader();
+            let mut end = 0;
+            while end < ANSWER.len() {
+                end = (end + step).min(ANSWER.len());
+                while !ANSWER.is_char_boundary(end) {
+                    end += 1;
+                }
+                let over = end == ANSWER.len();
+                assert_eq!(
+                    reader.read(&ANSWER[..end], over),
+                    canvas().part(&ANSWER[..end], over),
+                    "step {step}, at {end}"
+                );
+            }
+            // Another answer is read from its start.
+            assert_eq!(reader.read("Hi.", true).said, "Hi.");
         }
     }
 

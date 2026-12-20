@@ -127,21 +127,38 @@ impl Picture {
         })
     }
 
+    /// The file's size and when it last changed: what tells one reading of it
+    /// from the next. `None` when it cannot be read or is too large.
+    fn stamp(&self) -> Option<Stamp> {
+        let file = std::fs::metadata(&self.path).ok()?;
+        // Base64 is four characters for every three bytes.
+        if file.len() == 0 || file.len() > (tori::PROMPT_IMAGE_BYTES / 4 * 3) as u64 {
+            return None;
+        }
+        Some((file.len(), file.modified().ok()))
+    }
+
     /// The file as Tori sends it; `None` when it cannot be read or is too large.
     fn load(&self) -> Option<PromptImage> {
         use base64::Engine;
-        let size = std::fs::metadata(&self.path).ok()?.len();
-        // Base64 is four characters for every three bytes.
-        if size == 0 || size > (tori::PROMPT_IMAGE_BYTES / 4 * 3) as u64 {
-            return None;
-        }
+        self.stamp()?;
         let bytes = std::fs::read(&self.path).ok()?;
         Some(PromptImage {
             mime_type: self.mime_type.clone(),
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            data: base64::engine::general_purpose::STANDARD
+                .encode(bytes)
+                .into(),
         })
     }
 }
+
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+/// Pictures already read and encoded, by file. One is read again only when its
+/// file changed. It holds the latest [`tori::PROMPT_IMAGES`] a conversation
+/// sends, and is never saved.
+#[derive(Debug, Clone, Default)]
+struct Encoded(BTreeMap<PathBuf, (Stamp, PromptImage)>);
 
 /// The agent, and optionally its model and effort, for the next turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +219,8 @@ pub struct Chat {
     /// ACP session options set before every prompt (Tori's `session_options`).
     #[serde(default)]
     session_options: BTreeMap<String, String>,
+    #[serde(skip)]
+    encoded: Encoded,
 }
 
 impl Chat {
@@ -217,6 +236,7 @@ impl Chat {
             timeout: None,
             artifacts: role == Role::Write,
             session_options: BTreeMap::new(),
+            encoded: Encoded::default(),
         }
     }
 
@@ -373,7 +393,7 @@ impl Chat {
             true => artifacts::snapshot(&self.repo).await,
             false => None,
         };
-        let (request, unread) = self.request_with_pictures(cancel);
+        let (request, unread) = self.request_with_pictures(cancel).await;
         let (tx, mut rx) = tori::progress_channel();
         self.thread.begin();
         let thread = &mut self.thread;
@@ -468,32 +488,58 @@ impl Chat {
         }
     }
 
-    /// The request with the pictures read from their files, and how many of
-    /// those the next prompt would carry could not be read.
-    fn request_with_pictures(&self, cancel: CancelToken) -> (TurnRequest, usize) {
+    /// The request with its pictures, and how many of those the next prompt
+    /// would carry could not be read. A file is read and encoded once, off the
+    /// async thread; after that a turn only looks at its size and date.
+    async fn request_with_pictures(&mut self, cancel: CancelToken) -> (TurnRequest, usize) {
         let mut request = self.request(cancel);
         let seen = match &request.resume_session_id {
             Some(_) => self.session.as_ref().map_or(0, |s| s.seen),
             None => 0,
         };
         // The latest pictures of the conversation, and where the unseen ones begin.
-        let all: Vec<(usize, &Picture)> = self
+        let all: Vec<(usize, Picture)> = self
             .transcript
             .iter()
             .enumerate()
-            .flat_map(|(ix, m)| m.pictures.iter().map(move |p| (ix, p)))
+            .flat_map(|(ix, m)| m.pictures.iter().map(move |p| (ix, p.clone())))
             .collect();
-        let kept = &all[all.len().saturating_sub(tori::PROMPT_IMAGES)..];
+        let kept = all[all.len().saturating_sub(tori::PROMPT_IMAGES)..].to_vec();
+        let known = std::mem::take(&mut self.encoded.0);
+        let read = tokio::task::spawn_blocking(move || {
+            let mut known = known;
+            let mut now = BTreeMap::new();
+            let images: Vec<(usize, Option<PromptImage>)> = kept
+                .into_iter()
+                .map(|(ix, picture)| {
+                    let image = picture.stamp().and_then(|stamp| {
+                        let image = match known.remove(&picture.path) {
+                            Some((was, image)) if was == stamp => image,
+                            _ => picture.load()?,
+                        };
+                        now.insert(picture.path.clone(), (stamp, image.clone()));
+                        Some(image)
+                    });
+                    (ix, image)
+                })
+                .collect();
+            (images, now)
+        })
+        .await;
+        let Ok((images, now)) = read else {
+            return (request, 0);
+        };
+        self.encoded.0 = now;
         let mut unread = 0;
-        for (ix, picture) in kept {
-            match picture.load() {
+        for (ix, image) in images {
+            match image {
                 Some(image) => {
-                    if *ix >= seen {
+                    if ix >= seen {
                         request.images.continuation.push(image.clone());
                     }
                     request.images.full.push(image);
                 }
-                None if *ix >= seen => unread += 1,
+                None if ix >= seen => unread += 1,
                 None => {}
             }
         }
@@ -778,7 +824,7 @@ mod tests {
         assert!(Picture::at(dir.path().join("notes.txt")).is_none());
         let pictures = vec![Picture::at(&png).unwrap(), Picture::at(&gone).unwrap()];
 
-        let agent = Agent::answering(&[("s1", "A fish."), ("s1", "Yes.")]);
+        let agent = Agent::answering(&[("s1", "A fish."), ("s1", "Yes."), ("s1", "Still.")]);
         let mut chat = chat(Role::Read);
         let mut notices = Vec::new();
         chat.say_with(
@@ -802,7 +848,7 @@ mod tests {
         // A new session: the picture, as base64, and a line that says it came.
         assert_eq!(sent[0].images.full.len(), 1);
         assert_eq!(sent[0].images.full[0].mime_type, "image/png");
-        assert_eq!(sent[0].images.full[0].data, "iVBORw==");
+        assert_eq!(&*sent[0].images.full[0].data, "iVBORw==");
         assert!(sent[0]
             .prompt
             .contains("What is this?\n\n[2 pictures came with this message]"));
@@ -813,6 +859,16 @@ mod tests {
         // The resumed session has seen it; a replacement session would get it again.
         assert!(sent[1].images.continuation.is_empty());
         assert_eq!(sent[1].images.full.len(), 1);
+        // It was read and encoded once: the second turn sends the same bytes.
+        assert!(std::sync::Arc::ptr_eq(
+            &sent[0].images.full[0].data,
+            &sent[1].images.full[0].data
+        ));
+        // A file that changed is read again.
+        std::fs::write(&png, b"\x89PNG-new").unwrap();
+        say(&mut chat, &agent, "And now?").await;
+        let sent = agent.requests();
+        assert_ne!(sent[2].images.full[0].data, sent[1].images.full[0].data);
         // The thread and the kept chat name the files, not their bytes.
         assert!(matches!(
             &chat.thread().entries()[0],

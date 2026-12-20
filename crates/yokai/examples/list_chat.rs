@@ -95,18 +95,33 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
-    // 1. How agents are started. `Confined` keeps a read role to reading.
-    let limits = Limits::from_env().context("no home folder")?;
+    // 1. How agents are started. `Confined` keeps a read role to reading: the
+    //    agent writes its own state and the folder it works in, and reads
+    //    little else. The agent is kept running between turns, so only the
+    //    first turn waits for it to start.
     if !confine::available() {
         bail!("this example confines its agent, which needs macOS");
     }
+    let data = std::env::temp_dir().join("list-chat-example");
+    let room = data.join("room");
+    std::fs::create_dir_all(&room)?;
+    let limits = Limits::from_env()
+        .context("no home folder")?
+        .writable(&room);
     let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
-    // The agent is kept running between turns, so only the first turn waits
-    // for it to start.
     let connector = tori::NativeAcpConnector::new(resolver.clone())
         .keeping_agents(std::time::Duration::from_secs(300));
-    let room = std::env::temp_dir();
 
+    // `--rules <agent>` prints the sandbox rules that agent is started under.
+    if args.first().is_some_and(|a| a == "--rules") {
+        use tori::ResolveAgent;
+        let agent = args.get(1).context("usage: --rules <agent>")?;
+        let launch = resolver
+            .resolve(agent)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+        println!("{}", launch.args.get(1).map_or("", String::as_str));
+        return Ok(());
+    }
     if args.first().is_some_and(|a| a == "--models") {
         let agent = args.get(1).context("usage: --models <agent>")?;
         let menu = tori::list_models(resolver.as_ref(), agent, &room).await?;
@@ -126,7 +141,7 @@ async fn main() -> Result<()> {
         .context("usage: list_chat <agent> [--picture <file>]")?;
 
     // 2. Where conversations are kept: the program's own data folder.
-    let store = Store::open(room.join("list-chat-example"))?;
+    let store = Store::open(data.join("chats"))?;
     let commands = Commands::new("list");
     let mut list = List::default();
     let mut kept = match store.list()?.chats.into_iter().find(|k| !k.archived) {

@@ -171,8 +171,8 @@ through to do something. The program checks it and carries it out, or says back 
 _Avoid_: tool call (the agent's own tools, reported by ACP), action
 
 **Confined agent**:
-An agent started inside the macOS sandbox for a read role: it writes only its own state, reads none of
-the person's folders and drives no other application (ADR-0085).
+An agent started inside the macOS sandbox for a read role: it writes only its own state, reads only
+what it is given and drives no other application (ADR-0085, ADR-0087).
 _Avoid_: sandboxed run (the Linux VM of a run, ADR-0024)
 
 **Artifact**:

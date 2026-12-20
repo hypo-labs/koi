@@ -217,7 +217,7 @@ Install commands for users:
 <!-- x-release-please-start-version -->
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.18/koi-installer.sh | sh
+  https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.19/koi-installer.sh | sh
 koi setup                                     # junji (+ yokai helper skill) for your agents, and yokai
 koi update                                    # later updates of koi, yokai and the skills
 koi doctor                                    # versions, skills per agent, PATH, yokai doctor
@@ -234,7 +234,7 @@ Alternatives: `npx skills add getkoi/koi --skill junji` (or `--skill yokai`); in
 <!-- x-release-please-start-version -->
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.18/koi-installer.sh | sh
+  https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.19/koi-installer.sh | sh
 ~/.cargo/bin/koi --version                         # prints the version you just released
 ~/.cargo/bin/koi setup                             # pick an agent; installs yokai of the same version
 ~/.cargo/bin/koi doctor                            # koi and yokai match; skills show the same version

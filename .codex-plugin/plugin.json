@@ -1,6 +1,6 @@
 {
   "name": "koi",
-  "version": "1.0.0-alpha.18",
+  "version": "1.0.0-alpha.19",
   "description": "The Junji method skill for long, multi-session engineering projects, plus the optional Yokai helper skill.",
   "author": {
     "name": "matheusps",

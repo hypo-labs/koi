@@ -13,7 +13,7 @@
       "name": "junji",
       "source": "./",
       "strict": false,
-      "version": "1.0.0-alpha.18",
+      "version": "1.0.0-alpha.19",
       "description": "A method skill for long, multi-session engineering projects. Plans, decisions, and progress live in the repository.",
       "author": {
         "name": "matheusps",
@@ -37,7 +37,7 @@
       "name": "yokai",
       "source": "./",
       "strict": false,
-      "version": "1.0.0-alpha.18",
+      "version": "1.0.0-alpha.19",
       "description": "Optional helpers for Yokai-owned verification, phase assessment and sandbox setup, and for handing one prompt to another agent.",
       "author": {
         "name": "matheusps",

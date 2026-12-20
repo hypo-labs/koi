@@ -119,7 +119,8 @@ pub const PROMPT_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub struct PromptImage {
     /// `image/png`, `image/jpeg`…
     pub mime_type: String,
-    pub data: String,
+    /// Shared, so a picture kept for many turns is encoded and held once.
+    pub data: std::sync::Arc<str>,
 }
 
 impl std::fmt::Debug for PromptImage {
@@ -341,7 +342,9 @@ pub use events::{
     ToolLocation, ToolStatus,
 };
 pub use launch::{AgentLaunch, FixedLaunches, ResolveAgent, LAUNCH_MAX_ARG_BYTES};
-pub use native_acp::{list_models, list_session_options, NativeAcpConnector};
+pub use native_acp::{
+    list_models, list_session_options, NativeAcpConnector, KEEP_IDLE_MAX, KEPT_AGENTS,
+};
 pub use outcome::{AuthMethodInfo, AuthMethodKind, StopReason, ToriError, TurnErrorKind};
 pub use progress::{
     progress_channel, ProgressEmitter, PENDING_TEXT_CAP, PROGRESS_CHANNEL_CAP, STREAM_HOLD_CAP,

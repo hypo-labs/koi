@@ -200,6 +200,41 @@ impl Store {
         Ok(listed)
     }
 
+    /// Every conversation by its title, in the order of [`Self::list`], without
+    /// the conversations themselves: what a list on screen needs. Each file is
+    /// still read, but nothing of what was said is built from it.
+    pub fn titles(&self) -> Result<Titles> {
+        let mut titles = Titles::default();
+        let entries = std::fs::read_dir(&self.dir)
+            .with_context(|| format!("could not read {}", self.dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let id = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(|stem| stem.parse::<u64>().ok());
+            let Some(id) = id else { continue };
+            let titled = std::fs::File::open(&path)
+                .ok()
+                .map(std::io::BufReader::new)
+                .and_then(|file| serde_json::from_reader::<_, Titled>(file).ok());
+            match titled {
+                Some(titled) if titled.id == id => titles.chats.push(titled),
+                _ => titles.unread.push(path),
+            }
+        }
+        titles.chats.sort_by_key(|k| {
+            (
+                k.archived,
+                std::cmp::Reverse(k.used),
+                std::cmp::Reverse(k.id),
+            )
+        });
+        titles.unread.sort();
+        Ok(titles)
+    }
+
     /// Put a conversation away, or bring it back. `false` when it is not there.
     pub fn archive(&self, id: u64, away: bool) -> Result<bool> {
         self.change(id, |kept| kept.archived = away)
@@ -233,6 +268,25 @@ impl Store {
             Err(e) => Err(e).with_context(|| format!("could not delete {}", file.display())),
         }
     }
+}
+
+/// A kept conversation without what was said in it: one line of a list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Titled {
+    pub id: u64,
+    pub title: String,
+    pub made: u64,
+    pub used: u64,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// What [`Store::titles`] found.
+#[derive(Debug, Default)]
+pub struct Titles {
+    pub chats: Vec<Titled>,
+    /// Files named like a conversation that could not be read as one.
+    pub unread: Vec<PathBuf>,
 }
 
 /// What [`Store::list`] found.
@@ -346,6 +400,13 @@ mod tests {
             .map(|k| (k.title.as_str(), k.archived))
             .collect();
         assert_eq!(titles, vec![("A boat", false), ("Draw a fish", true)]);
+        // The same list, by title alone.
+        let by_title = store.titles().unwrap();
+        let ids: Vec<u64> = by_title.chats.iter().map(|t| t.id).collect();
+        assert_eq!(ids, listed.chats.iter().map(|k| k.id).collect::<Vec<_>>());
+        assert_eq!(by_title.chats[0].title, "A boat");
+        assert!(by_title.chats[1].archived);
+        assert!(by_title.unread.is_empty());
 
         assert!(store.delete(boat.id).unwrap());
         assert!(!store.delete(boat.id).unwrap());

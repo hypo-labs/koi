@@ -161,6 +161,23 @@ It sends no request for a child session. `native_acp::tests::fake`:
 `a_cancel_while_a_subagent_works_cancels_the_parent`,
 `a_turn_without_subagents_does_not_wait`.
 
+## An agent kept between turns (ADR-0086)
+
+A caller can ask for it with `NativeAcpConnector::keeping_agents(idle)`; without that, every
+turn starts its own adapter and nothing outlives it. Asked for, an adapter is kept only after a
+turn that ended well and will be continued, and is used again only for a turn that resumes its
+session, for the same agent and folder. It is bounded: at most `KEPT_AGENTS` (4) adapters a
+connector, each waiting at most `KEEP_IDLE_MAX` (30 minutes, less when the caller says so). It
+ends as at the end of a turn when it has waited that long, when another takes its place, and
+when the connector and its clones are dropped. During a turn nothing changes: dropping the turn
+kills the adapter at once, and each turn has its own posture, budget and cancel. Between two
+turns the adapter's events belong to no turn: they are dropped, and a permission request is
+answered `cancelled`. `native_acp::tests::fake`:
+`a_kept_agent_takes_the_next_turn_of_its_session`, `another_session_starts_its_own_agent`,
+`a_kept_agent_goes_when_it_has_waited_long_enough`, `what_is_kept_is_bounded`,
+`dropping_the_turn_still_kills_the_agent_at_once`; `architecture.rs`:
+`progress_buffers_are_bounded`.
+
 ## Keeping the agent open (ADR-0078)
 
 A caller can set `TurnRequest.keep_open`. After an `end_turn` with no child session

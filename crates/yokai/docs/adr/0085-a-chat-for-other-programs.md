@@ -72,3 +72,4 @@ in a store, and the role is still the program's.
 - The sandbox is macOS only (`sandbox-exec`, which Apple marks as deprecated but ships and uses).
   The list of agent state folders is yokai's to keep current as agents move their files.
 - Not yet: MCP servers for a session, audio, and a sandbox on Linux.
+- [ADR-0086](0086-an-agent-kept-between-turns.md) keeps the agent running between turns.

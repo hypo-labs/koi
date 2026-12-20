@@ -3476,6 +3476,7 @@ mod tests {
                 live_session_role: None,
                 resume_session_id: Some("sess-1".into()),
                 keep_open: None,
+                images: Default::default(),
                 continuation_prompt: None,
             },
             tx,

@@ -71,6 +71,7 @@ pub async fn run(
         live_session_role: None,
         resume_session_id: None,
         keep_open: None,
+        images: Default::default(),
         continuation_prompt: None,
     }
     .bind_live_session(req.live_session_path.as_deref(), req.role.as_str());

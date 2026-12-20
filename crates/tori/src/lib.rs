@@ -107,6 +107,43 @@ pub enum PermissionMode {
     ApproveReads,
 }
 
+/// At most this many pictures go with one prompt; the latest are kept.
+pub const PROMPT_IMAGES: usize = 8;
+/// One picture's base64 text may be this long (about 3.7 MiB of image).
+pub const PROMPT_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// A picture for the agent: its bytes in base64, as ACP carries them. The caller
+/// encodes it; Tori reads no file. It is sent only to an agent that takes
+/// pictures (`promptCapabilities.image`); otherwise it is left out with a notice.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PromptImage {
+    /// `image/png`, `image/jpeg`…
+    pub mime_type: String,
+    pub data: String,
+}
+
+impl std::fmt::Debug for PromptImage {
+    // Never the picture itself: a debug line must not carry a person's content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PromptImage({}, {} bytes of base64)",
+            self.mime_type,
+            self.data.len()
+        )
+    }
+}
+
+/// The pictures of a turn, one list per prompt: like the text, a new session
+/// and a resumed one are sent different things.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptImages {
+    /// Sent with [`TurnRequest::prompt`].
+    pub full: Vec<PromptImage>,
+    /// Sent with [`TurnRequest::continuation_prompt`], when that is what is sent.
+    pub continuation: Vec<PromptImage>,
+}
+
 /// What a caller hands a connector to run one turn.
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -153,6 +190,8 @@ pub struct TurnRequest {
     /// releases it (ADR-0078). `None` ⇒ the turn ends with the prompt (and its
     /// child sessions, ADR-0077).
     pub keep_open: Option<KeepOpen>,
+    /// Pictures sent with the prompt, after its text. Empty ⇒ text only.
+    pub images: PromptImages,
 }
 
 impl TurnRequest {
@@ -301,7 +340,7 @@ pub use events::{
     PlanPriority, PlanSnapshot, PlanStatus, SessionInfo, ToolCallEvent, ToolContent, ToolKind,
     ToolLocation, ToolStatus,
 };
-pub use launch::{AgentLaunch, FixedLaunches, ResolveAgent};
+pub use launch::{AgentLaunch, FixedLaunches, ResolveAgent, LAUNCH_MAX_ARG_BYTES};
 pub use native_acp::{list_models, list_session_options, NativeAcpConnector};
 pub use outcome::{AuthMethodInfo, AuthMethodKind, StopReason, ToriError, TurnErrorKind};
 pub use progress::{
@@ -336,6 +375,7 @@ mod tests {
             live_session_role: None,
             resume_session_id: None,
             keep_open: None,
+            images: Default::default(),
             continuation_prompt: None,
             cancel: None,
         }

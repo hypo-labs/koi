@@ -18,12 +18,19 @@
 //! each turn's end with its cost and the files it changed). An interface follows
 //! the thread through [`Update`]s; it needs nothing else.
 //!
+//! For a program that puts a chat beside its own work (ADR-0085): a message can
+//! bring [`Picture`]s; [`commands`] lets the agent act on the program;
+//! [`confine`] keeps a read role to reading; [`store`] keeps many conversations.
+//!
 //! A `Chat` writes no file of its own. It is `Serialize`/`Deserialize`, so a
 //! caller can keep it between runs where it likes. For a write role it takes a
 //! snapshot of the working tree before and after each turn ([`artifacts`]).
 
 pub mod artifacts;
+pub mod commands;
+pub mod confine;
 pub mod diagnose;
+pub mod store;
 pub mod thread;
 
 pub use artifacts::{Artifact, Change};
@@ -35,8 +42,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tori::{
-    AgentConnector, CancelToken, PermissionMode, ProgressEvent, TurnErrorKind, TurnRequest,
-    TurnSummary,
+    AgentConnector, CancelToken, PermissionMode, ProgressEvent, PromptImage, TurnErrorKind,
+    TurnRequest, TurnSummary,
 };
 
 /// What the agent may do in this conversation. Chosen by the program, never by
@@ -69,6 +76,71 @@ pub enum Speaker {
 pub struct Message {
     pub speaker: Speaker,
     pub text: String,
+    /// Pictures the person sent with it. Only their paths are kept: each file is
+    /// read when a turn sends it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
+impl Message {
+    pub fn person(text: impl Into<String>) -> Self {
+        Self {
+            speaker: Speaker::Person,
+            text: text.into(),
+            pictures: Vec::new(),
+        }
+    }
+
+    pub fn agent(text: impl Into<String>) -> Self {
+        Self {
+            speaker: Speaker::Agent,
+            text: text.into(),
+            pictures: Vec::new(),
+        }
+    }
+}
+
+/// A picture file sent with a message (ADR-0085). An agent that takes pictures
+/// over ACP is sent its bytes; another is told only that one was attached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    pub path: PathBuf,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub mime_type: String,
+}
+
+impl Picture {
+    /// A picture by its file name's ending; `None` for a kind agents do not take.
+    pub fn at(path: impl Into<PathBuf>) -> Option<Self> {
+        let path = path.into();
+        let ending = path.extension()?.to_str()?.to_ascii_lowercase();
+        let mime_type = match ending.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return None,
+        };
+        Some(Self {
+            path,
+            mime_type: mime_type.into(),
+        })
+    }
+
+    /// The file as Tori sends it; `None` when it cannot be read or is too large.
+    fn load(&self) -> Option<PromptImage> {
+        use base64::Engine;
+        let size = std::fs::metadata(&self.path).ok()?.len();
+        // Base64 is four characters for every three bytes.
+        if size == 0 || size > (tori::PROMPT_IMAGE_BYTES / 4 * 3) as u64 {
+            return None;
+        }
+        let bytes = std::fs::read(&self.path).ok()?;
+        Some(PromptImage {
+            mime_type: self.mime_type.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
 }
 
 /// The agent, and optionally its model and effort, for the next turn.
@@ -127,6 +199,9 @@ pub struct Chat {
     timeout: Option<Duration>,
     /// Find the files each turn changed. On for a write role.
     artifacts: bool,
+    /// ACP session options set before every prompt (Tori's `session_options`).
+    #[serde(default)]
+    session_options: BTreeMap<String, String>,
 }
 
 impl Chat {
@@ -141,7 +216,20 @@ impl Chat {
             session: None,
             timeout: None,
             artifacts: role == Role::Write,
+            session_options: BTreeMap::new(),
         }
+    }
+
+    /// Set an ACP session option before every prompt, by category, id or name
+    /// (`Mode`, `fast`…): Tori's `session_options`. The model and the effort have
+    /// their own place in [`Choice`].
+    pub fn with_session_option(
+        mut self,
+        option: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.session_options.insert(option.into(), value.into());
+        self
     }
 
     /// Find (or not) the files each turn changed.
@@ -202,11 +290,17 @@ impl Chat {
     /// Add the person's message without running a turn (several can wait for
     /// one answer). The thread's new entry is returned, not sent to a callback.
     pub fn push(&mut self, text: impl Into<String>) -> Update {
+        self.push_with(text, Vec::new())
+    }
+
+    /// [`Self::push`], with pictures for the agent to look at.
+    pub fn push_with(&mut self, text: impl Into<String>, pictures: Vec<Picture>) -> Update {
         let text = text.into();
-        let update = self.thread.person(&text);
+        let update = self.thread.person(&text, &pictures);
         self.transcript.push(Message {
             speaker: Speaker::Person,
             text,
+            pictures,
         });
         update
     }
@@ -218,7 +312,7 @@ impl Chat {
         for message in &transcript {
             match message.speaker {
                 Speaker::Person => {
-                    self.thread.person(&message.text);
+                    self.thread.person(&message.text, &message.pictures);
                 }
                 Speaker::Agent => {
                     self.thread.begin();
@@ -251,6 +345,20 @@ impl Chat {
         self.answer(connector, cancel, on_update).await
     }
 
+    /// [`Self::say`], with pictures for the agent to look at.
+    pub async fn say_with(
+        &mut self,
+        connector: &dyn AgentConnector,
+        text: impl Into<String>,
+        pictures: Vec<Picture>,
+        cancel: CancelToken,
+        mut on_update: impl FnMut(&Thread, Update) + Send,
+    ) -> Result<Reply> {
+        let added = self.push_with(text, pictures);
+        on_update(&self.thread, added);
+        self.answer(connector, cancel, on_update).await
+    }
+
     /// Run a turn that answers the person's messages since the agent last spoke.
     /// `on_update` sees every progress event and every change to the thread as
     /// it happens; `cancel` stops the turn.
@@ -265,7 +373,7 @@ impl Chat {
             true => artifacts::snapshot(&self.repo).await,
             false => None,
         };
-        let request = self.request(cancel);
+        let (request, unread) = self.request_with_pictures(cancel);
         let (tx, mut rx) = tori::progress_channel();
         self.thread.begin();
         let thread = &mut self.thread;
@@ -276,6 +384,14 @@ impl Chat {
                 on_update(thread, update);
             }
         };
+        if unread > 0 {
+            take(ProgressEvent::Notice(match unread {
+                1 => "1 picture was not sent: its file could not be read, or is too large".into(),
+                n => format!(
+                    "{n} pictures were not sent: their files could not be read, or are too large"
+                ),
+            }));
+        }
         let result = {
             let turn = connector.run_turn(request, tx);
             tokio::pin!(turn);
@@ -339,7 +455,7 @@ impl Chat {
             agent: self.choice.agent.clone(),
             model: self.choice.model.clone(),
             effort: self.choice.effort.clone(),
-            session_options: BTreeMap::new(),
+            session_options: self.session_options.clone(),
             timeout: self.timeout,
             prompt: self.full_prompt(),
             permission: self.role.permission(),
@@ -348,7 +464,40 @@ impl Chat {
             resume_session_id: resume.map(|s| s.id.clone()),
             cancel: Some(cancel),
             keep_open: None,
+            images: Default::default(),
         }
+    }
+
+    /// The request with the pictures read from their files, and how many of
+    /// those the next prompt would carry could not be read.
+    fn request_with_pictures(&self, cancel: CancelToken) -> (TurnRequest, usize) {
+        let mut request = self.request(cancel);
+        let seen = match &request.resume_session_id {
+            Some(_) => self.session.as_ref().map_or(0, |s| s.seen),
+            None => 0,
+        };
+        // The latest pictures of the conversation, and where the unseen ones begin.
+        let all: Vec<(usize, &Picture)> = self
+            .transcript
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, m)| m.pictures.iter().map(move |p| (ix, p)))
+            .collect();
+        let kept = &all[all.len().saturating_sub(tori::PROMPT_IMAGES)..];
+        let mut unread = 0;
+        for (ix, picture) in kept {
+            match picture.load() {
+                Some(image) => {
+                    if *ix >= seen {
+                        request.images.continuation.push(image.clone());
+                    }
+                    request.images.full.push(image);
+                }
+                None if *ix >= seen => unread += 1,
+                None => {}
+            }
+        }
+        (request, unread)
     }
 
     /// The whole conversation, for a new session.
@@ -366,6 +515,7 @@ impl Chat {
             });
             prompt.push_str(message.text.trim());
             prompt.push('\n');
+            prompt.push_str(&attached(&message.pictures, "\n"));
         }
         prompt.push_str("\nAnswer the person's last message now.\n");
         prompt
@@ -394,6 +544,7 @@ impl Chat {
                 prompt.push_str("\n\n");
             }
             prompt.push_str(message.text.trim());
+            prompt.push_str(&attached(&message.pictures, ""));
         }
         prompt
     }
@@ -423,10 +574,7 @@ impl Chat {
                 Reply::Failed { summary }
             };
         }
-        self.transcript.push(Message {
-            speaker: Speaker::Agent,
-            text: text.clone(),
-        });
+        self.transcript.push(Message::agent(text.clone()));
         self.session = summary.session_id.clone().map(|id| Session {
             agent,
             id,
@@ -434,6 +582,16 @@ impl Chat {
             seen: self.transcript.len(),
         });
         Reply::Answered { text, summary }
+    }
+}
+
+/// The line that tells an agent a message came with pictures, so one that was
+/// sent none (it takes no pictures) can say it did not see them.
+fn attached(pictures: &[Picture], end: &str) -> String {
+    match pictures.len() {
+        0 => String::new(),
+        1 => format!("\n[1 picture came with this message]{end}"),
+        n => format!("\n[{n} pictures came with this message]{end}"),
     }
 }
 
@@ -611,6 +769,65 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn pictures_go_with_the_message_that_brought_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.PNG");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        let gone = dir.path().join("gone.jpg");
+        assert!(Picture::at(dir.path().join("notes.txt")).is_none());
+        let pictures = vec![Picture::at(&png).unwrap(), Picture::at(&gone).unwrap()];
+
+        let agent = Agent::answering(&[("s1", "A fish."), ("s1", "Yes.")]);
+        let mut chat = chat(Role::Read);
+        let mut notices = Vec::new();
+        chat.say_with(
+            &agent,
+            "What is this?",
+            pictures,
+            CancelToken::new(),
+            |t, u| {
+                if let Update::Added(ix) = u {
+                    if let Entry::Notice(n) = &t.entries()[ix] {
+                        notices.push(n.clone());
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        say(&mut chat, &agent, "Sure?").await;
+
+        let sent = agent.requests();
+        // A new session: the picture, as base64, and a line that says it came.
+        assert_eq!(sent[0].images.full.len(), 1);
+        assert_eq!(sent[0].images.full[0].mime_type, "image/png");
+        assert_eq!(sent[0].images.full[0].data, "iVBORw==");
+        assert!(sent[0]
+            .prompt
+            .contains("What is this?\n\n[2 pictures came with this message]"));
+        assert_eq!(
+            notices,
+            vec!["1 picture was not sent: its file could not be read, or is too large"]
+        );
+        // The resumed session has seen it; a replacement session would get it again.
+        assert!(sent[1].images.continuation.is_empty());
+        assert_eq!(sent[1].images.full.len(), 1);
+        // The thread and the kept chat name the files, not their bytes.
+        assert!(matches!(
+            &chat.thread().entries()[0],
+            Entry::Person { pictures, .. } if pictures == &vec![png.clone(), gone.clone()]
+        ));
+        let kept = serde_json::to_string(&chat).unwrap();
+        assert!(kept.contains("shot.PNG") && !kept.contains("iVBORw"));
+        // A chat kept before pictures existed still opens.
+        let old = r#"{"speaker":"Person","text":"hi"}"#;
+        assert!(serde_json::from_str::<Message>(old)
+            .unwrap()
+            .pictures
+            .is_empty());
+    }
+
     /// Security sensor (`crates/tori/SECURITY.md`): the permission follows the
     /// role the program chose, and nothing else.
     #[test]
@@ -761,7 +978,7 @@ mod tests {
         .unwrap();
         let entries = chat.thread().entries();
         assert_eq!(entries.len(), 3, "{entries:?}");
-        assert!(matches!(&entries[0], Entry::Person { text } if text == "Hi"));
+        assert!(matches!(&entries[0], Entry::Person { text, .. } if text == "Hi"));
         assert!(matches!(&entries[1], Entry::Agent { text, .. } if text == "Hello there."));
         let Entry::End(end) = &entries[2] else {
             panic!("{entries:?}")

@@ -11,8 +11,10 @@
 //! the entries were cut back (a failed attempt the agent restarted).
 
 use super::artifacts::Artifact;
+use super::Picture;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use tori::{PlanStatus, ProgressEvent, ToolCallEvent, ToolContent, ToolStatus};
 
 /// What changed in the thread.
@@ -30,6 +32,9 @@ pub enum Update {
 pub enum Entry {
     Person {
         text: String,
+        /// The pictures sent with it, as the files the caller named.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<PathBuf>,
     },
     /// The agent's words and its thinking, until a tool call or a plan comes between.
     Agent {
@@ -173,8 +178,11 @@ impl Thread {
             .collect()
     }
 
-    pub(crate) fn person(&mut self, text: &str) -> Update {
-        self.entries.push(Entry::Person { text: text.into() });
+    pub(crate) fn person(&mut self, text: &str, pictures: &[Picture]) -> Update {
+        self.entries.push(Entry::Person {
+            text: text.into(),
+            pictures: pictures.iter().map(|p| p.path.clone()).collect(),
+        });
         Update::Added(self.entries.len() - 1)
     }
 
@@ -388,7 +396,7 @@ mod tests {
     #[test]
     fn text_and_thinking_share_an_entry_until_a_tool_comes_between() {
         let mut thread = Thread::default();
-        thread.person("hi");
+        thread.person("hi", &[]);
         thread.begin();
         thread.take(&ProgressEvent::Thought("Let me look.".into()));
         thread.take(&ProgressEvent::AgentText("Looking".into()));
@@ -493,7 +501,7 @@ mod tests {
     #[test]
     fn a_restarted_attempt_is_cut_back() {
         let mut thread = Thread::default();
-        thread.person("hi");
+        thread.person("hi", &[]);
         thread.begin();
         thread.take(&ProgressEvent::AgentText("half".into()));
         let updates = thread.take(&ProgressEvent::TurnRestarted);

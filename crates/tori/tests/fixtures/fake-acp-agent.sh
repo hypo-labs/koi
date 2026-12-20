@@ -11,6 +11,7 @@
 #   auth             session/new fails with auth_required (-32000)
 #   refuse           the prompt ends with stopReason refusal
 #   end-turn         the prompt ends with end_turn (no close capability)
+#   images           advertises promptCapabilities.image; ends with end_turn
 #   close            advertises session/close; the prompt ends with end_turn
 #   close-missing    like close, but session/close answers -32002
 #   cancel           streams "working", then answers session/cancel with cancelled
@@ -58,6 +59,7 @@ fi
 caps='{}'
 case $scenario in
   close|close-missing) caps='{"sessionCapabilities":{"close":{}}}' ;;
+  images) caps='{"promptCapabilities":{"image":true}}' ;;
 esac
 version=1
 [ "$scenario" = v2 ] && version=2
@@ -81,6 +83,8 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/prompt"'*)
       echo "session/prompt" >> "$log"
+      # How many pictures came with the prompt.
+      echo "prompt image $(printf '%s' "$line" | grep -o '"type":"image"' | wc -l | tr -d ' ')" >> "$log"
       prompt_id=$id
       case $scenario in
         refuse) reply "$id" '{"stopReason":"refusal"}' ;;

@@ -683,6 +683,15 @@ fn progress_buffers_are_bounded() {
                 <= 32 * 1024 * 1024,
             "worst-case structured payload in flight grew past 32 MiB"
         );
+        // Pictures a caller sends with a prompt (ADR-0085).
+        assert!(
+            tori::PROMPT_IMAGES <= 16,
+            "pictures per prompt grew past 16"
+        );
+        assert!(
+            tori::PROMPT_IMAGES * tori::PROMPT_IMAGE_BYTES <= 64 * 1024 * 1024,
+            "the pictures of one prompt grew past 64 MiB"
+        );
     }
     // A huge diff is cut to its caps with the cut flagged (bounded at run time too).
     let huge = "line\n".repeat(100_000);

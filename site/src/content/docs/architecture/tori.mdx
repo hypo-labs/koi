@@ -115,7 +115,7 @@ Tori speaks stable ACP v1 and enables no unstable feature. Supported means Tori 
 
 | Area | Status | Note |
 | --- | --- | --- |
-| `session/prompt` | Partial | The prompt is one text block. Images, audio and embedded resources are never sent |
+| `session/prompt` | Partial | The prompt is one text block. A caller can add pictures: up to 8, sent only to an agent that takes them. Audio and embedded resources are never sent |
 | Message and thought chunks | Supported | Text streams. An image, audio, resource or link block shows its kind, MIME type, name and URI, never its data |
 | `user_message_chunk` | Partial | It only arrives in a load replay, which is not shown |
 | `tool_call`, `tool_call_update` | Supported | Followed by id: title, kind, status, files and content. Diffs and text are capped. Terminal content cannot occur |

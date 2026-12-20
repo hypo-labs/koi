@@ -160,6 +160,21 @@ thinking, tool calls (state, files, output, diffs), the plan, notices and each t
 *transcript* is what the agent is told; the thread is what happened.
 _Avoid_: log, history
 
+**Picture**:
+An image file a person sends with a chat message. An agent that takes pictures over ACP is sent its
+bytes; another is told only that one came (ADR-0085).
+_Avoid_: attachment, screenshot (one kind of picture)
+
+**Command**:
+One line of JSON an agent writes, in a fenced block the program names, to ask the program it talks
+through to do something. The program checks it and carries it out, or says back why not (ADR-0085).
+_Avoid_: tool call (the agent's own tools, reported by ACP), action
+
+**Confined agent**:
+An agent started inside the macOS sandbox for a read role: it writes only its own state, reads none of
+the person's folders and drives no other application (ADR-0085).
+_Avoid_: sandboxed run (the Linux VM of a run, ADR-0024)
+
 **Artifact**:
 A file a chat turn added, changed or deleted, found by comparing Git trees of the working tree taken
 before and after the turn through a temporary index (ADR-0084). Write roles only.

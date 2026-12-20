@@ -38,6 +38,7 @@ async fn live_smoke(agent: &str, model: Option<&str>) -> TurnSummary {
         live_session_role: None,
         resume_session_id: None,
         keep_open: None,
+        images: Default::default(),
         continuation_prompt: None,
         cancel: None,
     };

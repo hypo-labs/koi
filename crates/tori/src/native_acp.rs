@@ -57,15 +57,16 @@ use crate::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, CancelNotification, ClientCapabilities, CloseSessionRequest,
-    ContentBlock, IdleStopReason, Implementation, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, NewSessionRequest, PermissionOption, PermissionOptionId,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StateUpdate,
-    StopReason as AcpStopReason, SubagentCapabilities, SubagentUpdate, TextContent, ToolCall,
-    ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+    ContentBlock, IdleStopReason, ImageContent, Implementation, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, NewSessionRequest, PermissionOption,
+    PermissionOptionId, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StateUpdate, StopReason as AcpStopReason,
+    SubagentCapabilities, SubagentUpdate, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
+    ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, ErrorCode, LineDirection};
@@ -359,6 +360,7 @@ async fn run_acp_turn(
         continuation_prompt,
         cancel,
         keep_open,
+        images,
     } = req;
     let retain_session = continuation_prompt.is_some();
     let posture = match permission {
@@ -437,6 +439,7 @@ async fn run_acp_turn(
             let setup = async {
                 let init = handshake(&conn, &c_acc).await?;
                 let can_close = init.agent_capabilities.session_capabilities.close.is_some();
+                let sees_images = init.agent_capabilities.prompt_capabilities.image;
                 let (sid, mut current_options, resumed, modes) = open_session(
                     &conn,
                     cwd,
@@ -527,9 +530,9 @@ async fn run_acp_turn(
                 // Overrides Tori set itself are reported as Notices already; a
                 // later `config_option_update` echoing them is not a change.
                 remember_options(&mut c_acc.lock().unwrap(), &applied);
-                Ok::<_, AcpError>((sid, can_close, resumed))
+                Ok::<_, AcpError>((sid, can_close, resumed, sees_images))
             };
-            let (sid, can_close, resumed) = tokio::select! {
+            let (sid, can_close, resumed, sees_images) = tokio::select! {
                 r = setup => r?,
                 reason = cancel_trigger(&f_token, deadline) => {
                     c_acc.lock().unwrap().cancel = Some(reason);
@@ -540,12 +543,17 @@ async fn run_acp_turn(
                 }
             };
 
+            let images = match resumed && continuation_prompt.is_some() {
+                true => images.continuation,
+                false => images.full,
+            };
             let prompt = session_prompt(prompt, continuation_prompt, resumed);
+            let (blocks, left_out) = prompt_blocks(prompt, images, sees_images, &agent_name);
+            for notice in left_out {
+                c_events.emit(ProgressEvent::Notice(notice));
+            }
             let request = conn
-                .send_request(PromptRequest::new(
-                    sid.clone(),
-                    vec![ContentBlock::Text(TextContent::new(prompt))],
-                ))
+                .send_request(PromptRequest::new(sid.clone(), blocks))
                 .block_task();
             tokio::pin!(request);
             let response = tokio::select! {
@@ -1623,6 +1631,64 @@ fn session_prompt(full: String, continuation: Option<String>, resumed: bool) -> 
     } else {
         full
     }
+}
+
+/// The prompt as ACP content: its text, then the pictures the agent can take.
+/// A picture is left out, and said so, when the agent takes none, when it is not
+/// an image or is too large, and when there are more than [`crate::PROMPT_IMAGES`]
+/// (the latest are kept).
+fn prompt_blocks(
+    prompt: String,
+    images: Vec<crate::PromptImage>,
+    sees_images: bool,
+    agent: &str,
+) -> (Vec<ContentBlock>, Vec<String>) {
+    let mut blocks = vec![ContentBlock::Text(TextContent::new(prompt))];
+    let mut notices = Vec::new();
+    if images.is_empty() {
+        return (blocks, notices);
+    }
+    let said = |n: usize, why: &str| match n {
+        1 => format!("1 picture was not sent: {why}"),
+        n => format!("{n} pictures were not sent: {why}"),
+    };
+    if !sees_images {
+        notices.push(said(
+            images.len(),
+            &format!("{agent} does not take pictures"),
+        ));
+        return (blocks, notices);
+    }
+    let usable = |i: &crate::PromptImage| {
+        let kind = i.mime_type.strip_prefix("image/").unwrap_or("");
+        let plain = !kind.is_empty()
+            && kind.len() <= 32
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        plain && !i.data.is_empty() && i.data.len() <= crate::PROMPT_IMAGE_BYTES
+    };
+    let total = images.len();
+    let mut good: Vec<crate::PromptImage> = images.into_iter().filter(usable).collect();
+    if good.len() < total {
+        notices.push(said(
+            total - good.len(),
+            "not an image, or larger than Tori sends",
+        ));
+    }
+    if good.len() > crate::PROMPT_IMAGES {
+        let over = good.len() - crate::PROMPT_IMAGES;
+        good.drain(..over);
+        notices.push(said(
+            over,
+            &format!("a prompt carries {} at most", crate::PROMPT_IMAGES),
+        ));
+    }
+    blocks.extend(
+        good.into_iter()
+            .map(|i| ContentBlock::Image(ImageContent::new(i.data, i.mime_type))),
+    );
+    (blocks, notices)
 }
 
 /// Open a session, reporting whether reattachment actually succeeded.
@@ -3537,6 +3603,71 @@ mod tests {
     /// Fake-agent tests: the adapter is `tests/fixtures/fake-acp-agent.sh`, a
     /// tiny scripted ACP agent, so the startup race, the typed errors, cancel,
     /// grace and kill run against a real child process.
+    fn image_blocks(blocks: &[ContentBlock]) -> usize {
+        blocks
+            .iter()
+            .filter(|b| matches!(b, ContentBlock::Image(_)))
+            .count()
+    }
+
+    #[test]
+    fn prompt_pictures_are_bounded_and_only_images() {
+        let png = |data: &str| crate::PromptImage {
+            mime_type: "image/png".into(),
+            data: data.into(),
+        };
+        // Text only: one block, nothing said.
+        let (blocks, notices) = prompt_blocks("hi".into(), vec![], true, "fake");
+        assert_eq!((blocks.len(), notices.len()), (1, 0));
+        // The text comes first; the latest pictures are kept.
+        let many: Vec<_> = (0..crate::PROMPT_IMAGES + 2)
+            .map(|n| png(&format!("AAAA{n}")))
+            .collect();
+        let (blocks, notices) = prompt_blocks("hi".into(), many, true, "fake");
+        assert!(matches!(blocks[0], ContentBlock::Text(_)));
+        assert_eq!(image_blocks(&blocks), crate::PROMPT_IMAGES);
+        let ContentBlock::Image(last) = blocks.last().unwrap() else {
+            panic!("the last block is a picture");
+        };
+        assert_eq!(last.data, format!("AAAA{}", crate::PROMPT_IMAGES + 1));
+        assert_eq!(
+            notices,
+            vec!["2 pictures were not sent: a prompt carries 8 at most"]
+        );
+        // Not an image, a made-up type, nothing in it, too large: left out.
+        let odd = vec![
+            crate::PromptImage {
+                mime_type: "text/html".into(),
+                data: "AAAA".into(),
+            },
+            crate::PromptImage {
+                mime_type: "image/png\u{1b}[2J".into(),
+                data: "AAAA".into(),
+            },
+            png(""),
+            png(&"A".repeat(crate::PROMPT_IMAGE_BYTES + 1)),
+            png("AAAA"),
+        ];
+        let (blocks, notices) = prompt_blocks("hi".into(), odd, true, "fake");
+        assert_eq!(image_blocks(&blocks), 1);
+        assert_eq!(
+            notices,
+            vec!["4 pictures were not sent: not an image, or larger than Tori sends"]
+        );
+    }
+
+    #[test]
+    fn a_picture_is_never_printed_by_debug() {
+        let image = crate::PromptImage {
+            mime_type: "image/png".into(),
+            data: "c2VjcmV0".into(),
+        };
+        assert_eq!(
+            format!("{image:?}"),
+            "PromptImage(image/png, 8 bytes of base64)"
+        );
+    }
+
     #[cfg(unix)]
     mod fake {
         use super::*;
@@ -3596,6 +3727,7 @@ mod tests {
                     live_session_role: None,
                     resume_session_id: None,
                     keep_open: None,
+                    images: Default::default(),
                     continuation_prompt: None,
                     cancel,
                 }
@@ -3606,6 +3738,68 @@ mod tests {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
+        }
+
+        fn picture() -> crate::PromptImage {
+            crate::PromptImage {
+                mime_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            }
+        }
+
+        /// A picture reaches an agent that takes pictures, after the text.
+        #[tokio::test]
+        async fn a_picture_is_sent_to_an_agent_that_takes_pictures() {
+            let fake = Fake::new("images");
+            let mut req = fake.req(Duration::from_secs(20), None);
+            req.images.full = vec![picture()];
+            let (tx, mut rx) = progress_channel();
+            let drain = tokio::spawn(async move {
+                let mut notices = Vec::new();
+                while let Some(e) = rx.recv().await {
+                    if let ProgressEvent::Notice(n) = e {
+                        notices.push(n);
+                    }
+                }
+                notices
+            });
+            let s = run_acp_turn(fake.agent("images"), req, tx).await.unwrap();
+            let notices = drain.await.unwrap();
+            assert!(!s.is_error, "{:?}", s.error);
+            assert!(fake.log().contains("prompt image 1"), "{}", fake.log());
+            assert!(
+                !notices.iter().any(|n| n.contains("picture")),
+                "{notices:?}"
+            );
+        }
+
+        /// An agent that takes no pictures is sent the text alone, and the
+        /// caller is told.
+        #[tokio::test]
+        async fn a_picture_is_left_out_for_an_agent_that_takes_none() {
+            let fake = Fake::new("no-images");
+            let mut req = fake.req(Duration::from_secs(20), None);
+            req.images.full = vec![picture()];
+            let (tx, mut rx) = progress_channel();
+            let drain = tokio::spawn(async move {
+                let mut notices = Vec::new();
+                while let Some(e) = rx.recv().await {
+                    if let ProgressEvent::Notice(n) = e {
+                        notices.push(n);
+                    }
+                }
+                notices
+            });
+            let s = run_acp_turn(fake.agent("end-turn"), req, tx).await.unwrap();
+            let notices = drain.await.unwrap();
+            assert!(!s.is_error, "{:?}", s.error);
+            assert!(fake.log().contains("prompt image 0"), "{}", fake.log());
+            assert!(
+                notices
+                    .iter()
+                    .any(|n| n == "1 picture was not sent: fake does not take pictures"),
+                "{notices:?}"
+            );
         }
 
         /// The connector starts exactly what the caller's resolver returned:

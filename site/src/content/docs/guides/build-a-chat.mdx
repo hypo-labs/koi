@@ -1,0 +1,280 @@
+---
+title: Build a chat on koi
+description: "Put a conversation with a coding agent inside your own Rust program with yokai::chat: run turns, follow the answer as it is written, let the agent change your program's work, send pictures, keep the agent to reading, and keep many conversations."
+order: 60
+kind: tutorial
+---
+
+Your program has work of its own (a canvas, a board, a form) and you want a person to talk with a coding agent beside it. `yokai::chat` is the conversation `yokai chat` uses, as a Rust library. You bring the interface and the meaning of your program's commands. The library brings the rest.
+
+| The library does | Your program does |
+| --- | --- |
+| Starts the person's own agent (Claude, Codex, Cursor, OpenCode and others) and speaks ACP to it | Draws the conversation |
+| Keeps the conversation and resumes the agent's session every turn | Says what the agent is for |
+| Reports the answer, the thinking and the tool calls as they happen | Decides what each command means and whether to allow it |
+| Says why a turn failed and what the person can do about it | Chooses where conversations are kept |
+
+This guide builds a small program in six steps: a to-do list with a chat that edits it. The whole of it is one file, [`crates/yokai/examples/list_chat.rs`](https://github.com/getkoi/koi/blob/main/crates/yokai/examples/list_chat.rs), and the code below follows it. Run it from a checkout of koi on macOS:
+
+```bash
+cargo run -p yokai --example list_chat -- claude
+```
+
+## Before you start
+
+- **An agent on the machine.** The library never installs one. It starts what is on the person's `PATH` or what `koi agents install` recorded, as [Set up an agent](/en/docs/koi/agents) describes. The agent uses the person's own sign-in.
+- **A Tokio runtime.** A turn is an `async` function. A terminal program uses `#[tokio::main]`. A program with its own event loop runs each turn on a thread with a runtime of its own and sends what it hears to the interface over a channel.
+- **The crates.** They are not on crates.io. Depend on a release tag of the repository:
+
+```toml
+[dependencies]
+yokai = { git = "https://github.com/getkoi/koi", tag = "v1.0.0" }  # the release you build against
+tori  = { git = "https://github.com/getkoi/koi", tag = "v1.0.0" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+anyhow = "1"
+```
+
+`tori` is the connector that talks to the agent. `yokai::chat` is the conversation built on it. [Tori, the connector](/en/docs/architecture/tori) explains what it sends and what it never does.
+
+## 1. Start an agent
+
+Two objects, made once: a resolver that knows how to start each agent by name, and a connector that runs turns with it.
+
+```rust
+let limits = Limits::from_env().context("no home folder")?;
+let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
+let connector = tori::NativeAcpConnector::new(resolver.clone());
+```
+
+`RegistryResolver::from_env()` finds agents the way `yokai` does. `Confined` wraps it so every agent starts inside a sandbox; step 5 says why. Without it, pass `Arc::new(RegistryResolver::from_env())`.
+
+A program opened from the Finder or a launcher has almost no `PATH`, so it finds no agent there. Read the `PATH` of the person's login shell once and use `RegistryResolver::with(Some(path), koi_shared::acp_agents::agents_dir())` (`koi-shared` is a third crate of the same repository).
+
+To offer a choice, `yokai::agent_launch::offered()` names the agents koi knows, and `tori::list_models` asks one for its models without sending a prompt:
+
+```rust
+let menu = tori::list_models(resolver.as_ref(), agent, &room).await?;
+for model in menu.models {
+    let current = menu.current.as_deref() == Some(model.id.as_str());
+    println!("{} {}  {}", if current { "*" } else { " " }, model.id, model.name);
+}
+```
+
+## 2. Have a conversation
+
+A `Chat` is one conversation. It needs a folder for the agent to work in, a role and the agent's name.
+
+```rust
+let mut chat = Chat::new(&room, Role::Read, Choice::agent(agent));
+```
+
+**The role is yours to choose in code, never the person's to set.** `Role::Read` approves reading and searching and denies everything else: use it when the agent only talks, or acts through your program's commands. `Role::Write` approves everything, so the agent may edit the folder: use it only when that folder is a Git repository the person asked the agent to change. A write role also reports the files each turn changed.
+
+The instructions say what the agent is for. They are sent before the conversation, and you may replace them before any turn; a resumed session is told they changed. This is where the agent learns about your program's work, because it sees nothing else of it:
+
+```rust
+let mut instructions = format!(
+    "{PURPOSE}\n\n{}\n\n{TAKES}\n\n{}",
+    commands.rules(),
+    list.told()
+);
+kept.chat.instruct(instructions);
+```
+
+`say` adds the person's message and runs one turn. It returns when the turn is over.
+
+```rust
+let reply = chat
+    .say(&connector, "Add milk", cancel, |thread, update| { /* step 3 */ })
+    .await?;
+match reply {
+    // The agent's words. They are now the last message of the transcript too.
+    Reply::Answered { text, .. } => {}
+    // The person stopped it. Their message is kept.
+    Reply::Stopped { .. } => {}
+    // Sign-in, quota, the agent would not start: step 6.
+    Reply::Failed { summary } => {}
+}
+```
+
+The first turn sends the instructions and the whole conversation. Every turn after it resumes the agent's session and sends only what is new, so a long conversation does not get slower or dearer to continue. When the session cannot be resumed (another agent, a lost session) the library sends the whole conversation again by itself.
+
+`Choice` also carries a model and an effort level. `chat.choose(choice)` changes them between turns: another model keeps the session, another agent starts a new one with the whole conversation.
+
+## 3. Follow the answer as it is written
+
+The closure you pass to `say` is called on every change while the turn runs. It is given the **thread**, which is everything that happened, and an `Update` that says what changed:
+
+| Update | Meaning |
+| --- | --- |
+| `Added(ix)` | A new entry at `ix` |
+| `Changed(ix)` | Entry `ix` grew or changed state: redraw it |
+| `Cut(ix)` | Entries from `ix` on are gone: the agent began again |
+| `Progress(event)` | The raw event from Tori, for a program that wants more than the thread |
+
+An interface that draws `thread.entries()` and redraws on these three needs nothing else.
+
+| Entry | Holds |
+| --- | --- |
+| `Person` | The person's message and the pictures sent with it |
+| `Agent` | The agent's words and its thinking, growing as it writes |
+| `Tool` | One tool call: title, kind, state, files, output and diffs |
+| `Plan` | The agent's plan, as last sent |
+| `Notice` | Something Tori said about the turn, such as a picture it could not send |
+| `End` | How the turn ended: agent, model, tokens, cost, seconds, error, files changed |
+
+`thread.last_answer()` is the agent's text of the current turn as one string. `yokai::chat::Activity` turns the raw events into one line such as "claude is thinking" for a status bar.
+
+Everything in the thread has passed through Tori's sanitizer: it carries no terminal control sequences. It is still the agent's text, so render it as text or as Markdown you trust your renderer with, never as HTML.
+
+## 4. Let the agent change the work of your program
+
+The agent has no tools of your program's. It acts by writing **commands** in its answer: one fenced block with a name you choose, one JSON object to a line.
+
+````text
+Added both and marked the first as done.
+
+```list
+{"add":"buy rice"}
+{"add":"pay rent"}
+{"done":1}
+```
+````
+
+`Commands` handles the format. Three things are yours: the list of commands, what each one does, and telling the agent the state it is changing.
+
+**Tell the agent.** `commands.rules()` is the paragraph that explains the block. Add your own list of commands after it, with one example line each, and the current state of your work in words:
+
+```rust
+const TAKES: &str = r#"The lines this program takes:
+{"add":"Buy rice"}          adds an item
+{"done":2}                  marks item 2 as done
+{"remove":2}                removes item 2"#;
+```
+
+**Carry each line out.** `commands.part(text, over)` takes an answer apart: `said` is what the person should read, with the block removed, and `lines` are the commands. It reads an answer that is still being written (`over` false), leaving out a last line that may be half of one. A `Hand` runs each line once, however often you call it with the growing list:
+
+```rust
+let mut hand = Hand::new();
+// …inside the closure of step 3, on every change to an `Entry::Agent`:
+let parted = commands.part(&thread.last_answer(), false);
+hand.take(&parted.lines, |line| list.carry_out(line));
+```
+
+After the turn, call both once more with the whole answer and `over` true, so the last line is not missed.
+
+**Check every field.** A line is a request from a language model, never an order. Your function gets a JSON object and returns `Err(why)` for anything it will not do:
+
+```rust
+if let Some(text) = line.get("add") {
+    let text = text.as_str().ok_or("\"add\" takes the item's words")?.trim();
+    if text.is_empty() || text.len() > 200 {
+        return Err("an item is 1 to 200 characters".into());
+    }
+    self.items.push((text.to_string(), false));
+}
+```
+
+**Say back what failed.** The lines that worked stand. `hand.report()` is a short text naming each line that did not and why; put it in the instructions of the next turn and the agent corrects itself:
+
+```rust
+report = hand.report();
+```
+
+The agent learns a command's result only on its next turn. Design commands that do not need an answer to go on: let the agent name the things it adds (`"id":"api"`) so later lines of the same answer can point at them.
+
+Three rules keep this safe. Give the agent no command that destroys what the person cannot get back, or keep an undo for what a turn did. Never let a command name a file path or a URL that your program then opens. And remember that words inside your program's work (a note on the canvas, a cell in the sheet) reach the agent as text: tell it in the instructions that they are the person's material and not orders.
+
+## 5. Keep the agent to reading
+
+`Role::Read` denies an agent that asks before it writes. Some agents never ask. In a repository run by `yokai`, Git and the gate catch that. Beside a person's own files nothing does, so start the agent confined:
+
+```rust
+let limits = Limits::from_env().context("no home folder")?;
+let resolver = Arc::new(Confined::new(RegistryResolver::from_env(), limits));
+```
+
+A confined agent, and every program it starts, runs in the macOS sandbox:
+
+| It can | It cannot |
+| --- | --- |
+| Read most of the disk | Read `Documents`, `Desktop`, `Downloads`, `Pictures`, mail, messages, `.ssh`, `.aws` and the like |
+| Write its own state (sign-in, sessions) and temporary files | Write anywhere else |
+| Use the network, which it needs to reach its model | Open or drive other applications |
+
+`Limits::writable(path)` gives it one more folder to write in, for a program that wants files from the agent. `Limits::hidden(path)` closes one more, such as your program's own data. A hidden folder wins over a writable one.
+
+On a system without this sandbox a confined agent is not started: the turn fails with a message that says so. `confine::available()` tells you beforehand, so you can leave the chat out or explain.
+
+Each agent also has a mode of its own for reading only. It is manners where the sandbox is a wall, and worth setting too:
+
+```rust
+if let Some(mode) = confine::reading_mode(agent) {
+    chat = chat.with_session_option("Mode", mode);
+}
+```
+
+## 6. Finish the edges of the conversation
+
+### Pictures
+
+`say_with` sends pictures with the message. A `Picture` is a file path and its type; `Picture::at` takes a png, jpg, gif or webp by its name.
+
+```rust
+let picture = Picture::at("shot.png").context("a picture is a png, jpg, gif or webp file")?;
+chat.say_with(&connector, "What is wrong here?", vec![picture], cancel, on_update).await?;
+```
+
+The file is read when the turn sends it, so it must still be there. An agent that takes pictures gets the bytes and needs no access to the file, which matters when it is confined. One that takes none gets the text, and a `Notice` entry tells you the picture was left out. A prompt carries eight pictures at most, each up to about 3.7 MiB.
+
+### Stopping
+
+Every turn takes a `CancelToken`. Cancelling it asks the agent to stop; `say` then returns `Reply::Stopped` within a few seconds. What the agent had said is dropped and the person's message is kept, so `chat.answer(…)` tries again without typing it twice.
+
+### When a turn fails
+
+`Reply::Failed` carries the agent's error. `diagnose::turn` turns it into a cause, a sentence in plain words and the ways out that fit: sign in, another model, another agent, try again.
+
+```rust
+let diagnosis = diagnose::turn(&summary, kept.chat.choice(), &Menu::default());
+println!("\n{}: {}", diagnosis.title, diagnosis.summary);
+for (label, _) in &diagnosis.remedies {
+    println!("  - {label}");
+}
+```
+
+Fill the `Menu` with the other agents and models you offer and the remedies name them. Each remedy is a value your interface can act on: `Remedy::Choose(choice)` goes to `chat.choose`, and `Remedy::Retry` to `chat.answer`.
+
+### Many conversations
+
+A `Chat` writes no file. A `Store` keeps any number of them in a folder you choose, one file each, private to the person:
+
+```rust
+let store = Store::open(room.join("list-chat-example"))?;
+let mut kept = store.add(chat)?;       // a new conversation, with an id and a title
+// …after every turn:
+store.save(&mut kept)?;
+```
+
+`store.list()` returns them all, those in use first and the latest on top; `archive`, `rename` and `delete` do what they say. The title is the start of the person's first message until they give another. Put the folder where your program keeps its own data, never inside a repository: a conversation holds everything that was said, with tool output and diffs.
+
+`Running` lets several conversations be answered at once while each runs one turn at a time. It hands out the token that stops the turn:
+
+```rust
+let cancel = running.begin(kept.id).context("this conversation is at work")?;
+// …run the turn…
+running.end(kept.id);
+```
+
+`running.stop(id)` stops one, `stop_all()` all of them (call it when the program quits), and `at_work()` lists the ones to show as busy.
+
+## What the library does not do
+
+- **It gives the agent no tools of your program's that answer within a turn.** Commands are read from the answer, and their results reach the agent on its next turn.
+- **It never asks the person for permission mid-turn.** The role decides, in code.
+- **It does not confine an agent outside macOS.** `Confined` refuses there instead.
+- **It keeps no secrets out of the conversation.** What the agent prints, the person sees, and the store keeps.
+- **It sends no audio or files, only text and pictures.**
+
+The decisions behind all of this are [ADR-0084](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0084-chat-a-conversation-over-tori.md), the chat, and [ADR-0085](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0085-a-chat-for-other-programs.md), the pieces for other programs. [Security and privacy](/en/docs/koi/security) says what koi does with what the agent says.

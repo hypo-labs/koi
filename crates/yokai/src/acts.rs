@@ -623,6 +623,7 @@ async fn agent_turn(
         live_session_role: None,
         resume_session_id: None,
         keep_open: None,
+        images: Default::default(),
         continuation_prompt: None,
     }
     .bind_live_session(Some(&cfg.live_session_path()), role.as_str());

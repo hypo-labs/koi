@@ -112,7 +112,7 @@ O Tori fala ACP v1 estável e não liga nenhum recurso instável. Aceito quer di
 
 | Área | Situação | Observação |
 | --- | --- | --- |
-| `session/prompt` | Parcial | O prompt é um bloco de texto. Imagens, áudio e recursos embutidos nunca são enviados |
+| `session/prompt` | Parcial | O prompt é um bloco de texto. Quem chama pode juntar imagens: até 8, enviadas só a um agente que as aceita. Áudio e recursos embutidos nunca são enviados |
 | Trechos de mensagem e de raciocínio | Aceito | O texto é transmitido. Um bloco de imagem, áudio, recurso ou link mostra o tipo, o MIME, o nome e a URI, nunca os dados |
 | `user_message_chunk` | Parcial | Só chega na repetição de um load, que não aparece |
 | `tool_call`, `tool_call_update` | Aceito | Acompanhados pelo id: título, tipo, status, arquivos e conteúdo. Diffs e texto têm limite. Conteúdo de terminal não acontece |

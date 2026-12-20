@@ -59,6 +59,6 @@ independent of the one that draws it.
 - Sessions are retained by the agent after each turn; agents keep them in their own stores.
 - A snapshot hashes changed and untracked files into Git's object store (loose objects Git
   collects as garbage). `.gitignore`d files are not seen; outside Git there are no artifacts.
-- Not yet: images and mentions in the person's message (Tori sends text only), a live terminal
+- Not yet: images (sent since [ADR-0085](0085-a-chat-for-other-programs.md)) and mentions in the person's message, a live terminal
   and client file access (Tori advertises neither), asking the person for permission (ADR-0066),
   and rewinding to an earlier message.

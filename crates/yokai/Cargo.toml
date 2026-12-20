@@ -26,6 +26,7 @@ serde_yaml = "0.9"
 anyhow = "1"
 thiserror = "2"
 sha2 = "0.11"
+base64 = "0.22" # pictures in a chat prompt go to Tori as base64 (ADR-0085)
 async-trait = "0.1"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }

@@ -26,7 +26,7 @@ connector" (architecture) for protocol coverage.
   user-configurable. The safety net is the gate, Git and the optional sandbox.
 - **The environment is inherited by decision.** The adapter child gets the
   caller's full environment. Tori does not filter it.
-- **Tori neither stores nor filters content.** It does not persist prompts, file
+- **Tori neither stores nor filters content.** It does not persist prompts, pictures, file
   contents or the environment. The only file it writes is the live-session handle
   (session id, agent, role), mode `0600` on Unix, removed when the turn finishes
   without error (token-savings lanes keep it on purpose to resume). It relays what
@@ -108,6 +108,20 @@ Under backpressure the emitter parks at most 32 tool calls (merged by id) plus o
 snapshot per plan, session info, command list, mode and config change. The worst
 case in flight is (progress channel + parked) × 32 KiB, a few MiB, and it is freed
 when the consumer reads it or the turn ends (after at most 1 s of waiting).
+
+## Pictures in a prompt (ADR-0085)
+
+A caller can send pictures with a prompt (`TurnRequest.images`), as base64 it encoded itself.
+Tori reads no file for them. It sends them only to an agent that advertises
+`promptCapabilities.image`, only with an `image/*` type made of plain characters, at most
+`PROMPT_IMAGES` (8, the latest) and `PROMPT_IMAGE_BYTES` (5 MiB of base64) each; what it leaves
+out it says in a notice that carries a count and no content. The pictures live in memory until
+the prompt is sent and are written nowhere; `PromptImage`'s `Debug` prints the type and the size,
+never the data. `native_acp::tests`: `prompt_pictures_are_bounded_and_only_images`,
+`a_picture_is_never_printed_by_debug`; `native_acp::tests::fake`:
+`a_picture_is_sent_to_an_agent_that_takes_pictures`,
+`a_picture_is_left_out_for_an_agent_that_takes_none`; `architecture.rs`:
+`progress_buffers_are_bounded`.
 
 ## Transport (agent-client-protocol 5.x)
 
@@ -208,6 +222,10 @@ Unless a path is given, a `module::tests::name` test lives in `crates/tori/src/`
   `crates/yokai/src/supervisor.rs`: `diagnose_grants_one_steered_rerun_then_advances`;
   `native_acp::tests::approve_all_selects_allow`,
   `native_acp::tests::approve_reads_allows_read_denies_edit`.
+- **A confined agent is never started loose.** A chat that asked for the macOS sandbox
+  (`yokai::chat::confine`, ADR-0085) starts the agent under `sandbox-exec` or not at all.
+  `crates/yokai/src/chat/confine.rs`: `a_confined_agent_starts_inside_the_sandbox_or_not_at_all`,
+  `it_writes_only_its_own_state_and_reads_nothing_private`.
 - **No trace-level `tracing` subscriber** in any crate. The ACP SDK (5.x) logs
   every JSON-RPC message at `trace`; it masks only MCP `env` and header values, so
   prompts, file contents and tool output would land in the log.

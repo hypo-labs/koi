@@ -1,6 +1,6 @@
 [package]
 name = "koi-shared"
-version = "1.0.0-alpha.18"
+version = "1.0.0-alpha.19"
 publish = false
 edition = "2021"
 description = "Agent skill detection and the release notice shared by koi and yokai."

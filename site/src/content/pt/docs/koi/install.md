@@ -65,7 +65,7 @@ No macOS ou no Linux, rode o instalador de shell desta versão:
 
 <!-- x-release-please-start-version -->
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.18/koi-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.19/koi-installer.sh | sh
 ```
 <!-- x-release-please-end -->
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0-alpha.19](https://github.com/hypo-labs/koi/compare/v1.0.0-alpha.18...v1.0.0-alpha.19) (2026-12-20)
+
+
+### Features
+
+* **tori:** keep an agent running between the turns of a conversation ([#184](https://github.com/hypo-labs/koi/issues/184)) ([8dd6081](https://github.com/hypo-labs/koi/commit/8dd6081e5067fc656fe423d80d0a1ec4eaec21e3))
+* **tori:** open an agent ahead of its first turn ([#186](https://github.com/hypo-labs/koi/issues/186)) ([b21a63d](https://github.com/hypo-labs/koi/commit/b21a63db641f1d638cd12c59a69967bfcd9ff3b6))
+* **yokai:** a chat for other programs to build on ([#179](https://github.com/hypo-labs/koi/issues/179)) ([8dbc2b4](https://github.com/hypo-labs/koi/commit/8dbc2b480aba08db23b96f2e209e5a9b8421b4bc))
+* **yokai:** a confined agent reads what it is given, and has its own state ([#185](https://github.com/hypo-labs/koi/issues/185)) ([ec5db49](https://github.com/hypo-labs/koi/commit/ec5db49bbf036b9b9f32eb7474ed90d4ac90d830))
+
 ## [1.0.0-alpha.18](https://github.com/hypo-labs/koi/compare/v1.0.0-alpha.17...v1.0.0-alpha.18) (2026-12-15)
 
 

@@ -50,6 +50,19 @@ let connector = tori::NativeAcpConnector::new(resolver.clone())
 
 `keeping_agents` mantém o agente em execução por esse tempo depois de uma resposta, para que a próxima mensagem não espere ele iniciar de novo. Crie o conector uma vez e execute todos os turnos no mesmo runtime do Tokio: um agente mantido vive ali, e sai quando o conector é descartado.
 
+A primeira mensagem ainda esperaria o agente iniciar. Quando a pessoa abrir uma conversa, inicie o agente antes, em segundo plano, e use-o quando ele tiver chegado:
+
+```rust
+// Quando a conversa é aberta (em um clone, fora da thread da interface):
+let prepared = chat.prepare(&connector).await;
+// Antes do turno, de volta onde o chat vive:
+if let Some(prepared) = prepared {
+    chat.adopt(prepared);
+}
+```
+
+`adopt` usa o agente preparado só se a conversa estiver onde estava; senão não faz nada, e o turno inicia um agente como de costume.
+
 `RegistryResolver::from_env()` acha os agentes como o `yokai` acha. `Confined` o envolve para que todo agente inicie dentro de um sandbox, onde ele lê pouco além de `room`, a pasta em que as conversas ficam; o passo 5 diz por quê. Sem ele, passe `Arc::new(RegistryResolver::from_env())`.
 
 Um programa aberto pelo Finder ou por um lançador quase não tem `PATH`, então não acha agente nenhum. Leia uma vez o `PATH` do shell de login da pessoa e use `RegistryResolver::with(Some(path), koi_shared::acp_agents::agents_dir())` (a `koi-shared` é uma terceira crate do mesmo repositório).
@@ -283,4 +296,4 @@ running.end(kept.id);
 - **Não tira segredos da conversa.** O que o agente imprime, a pessoa vê, e o store guarda.
 - **Não envia áudio nem arquivos, só texto e imagens.**
 
-As decisões por trás de tudo isso são a [ADR-0084](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0084-chat-a-conversation-over-tori.md), o chat, a [ADR-0085](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0085-a-chat-for-other-programs.md), as peças para outros programas, e a [ADR-0086](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0086-an-agent-kept-between-turns.md), o agente mantido entre turnos. [Segurança e privacidade](/docs/koi/security) diz o que o koi faz com o que o agente diz.
+As decisões por trás de tudo isso são a [ADR-0084](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0084-chat-a-conversation-over-tori.md), o chat, a [ADR-0085](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0085-a-chat-for-other-programs.md), as peças para outros programas, e a [ADR-0086](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0086-an-agent-kept-between-turns.md) com a [ADR-0088](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0088-an-agent-opened-ahead-of-its-first-turn.md), o agente mantido entre turnos e aberto antes do primeiro. [Segurança e privacidade](/docs/koi/security) diz o que o koi faz com o que o agente diz.

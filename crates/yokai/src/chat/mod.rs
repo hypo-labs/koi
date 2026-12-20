@@ -188,6 +188,15 @@ struct Session {
     seen: usize,
 }
 
+/// An agent started ahead of a turn by [`Chat::prepare`], for [`Chat::adopt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The session the conversation had when it was prepared.
+    was: Option<String>,
+    agent: String,
+    session: String,
+}
+
 /// How a turn ended.
 #[derive(Debug)]
 pub enum Reply {
@@ -377,6 +386,47 @@ impl Chat {
         let added = self.push_with(text, pictures);
         on_update(&self.thread, added);
         self.answer(connector, cancel, on_update).await
+    }
+
+    /// Start the agent ahead of the next turn, so that turn waits for no start
+    /// (ADR-0088): call it when the person opens the conversation. Nothing is
+    /// sent to the agent. `None` when the connector keeps no agents or the
+    /// agent did not start; the turn itself will say why. Give what comes
+    /// back to [`Self::adopt`].
+    pub async fn prepare(&self, connector: &dyn AgentConnector) -> Option<Prepared> {
+        let request = self.request(CancelToken::new());
+        let was = request.resume_session_id.clone();
+        let agent = request.agent.clone();
+        let session = connector.open_ahead(request).await?;
+        Some(Prepared {
+            was,
+            agent,
+            session,
+        })
+    }
+
+    /// Use the agent [`Self::prepare`] started. `false` when the conversation
+    /// moved on meanwhile (a turn ran, or another agent was chosen): then the
+    /// prepared agent is left to its wait.
+    pub fn adopt(&mut self, prepared: Prepared) -> bool {
+        let now = self
+            .session
+            .as_ref()
+            .filter(|s| s.agent == self.choice.agent)
+            .map(|s| s.id.clone());
+        if now != prepared.was || prepared.agent != self.choice.agent {
+            return false;
+        }
+        if now.as_deref() != Some(prepared.session.as_str()) {
+            // A session that has been told nothing yet.
+            self.session = Some(Session {
+                agent: prepared.agent,
+                id: prepared.session,
+                instructions: String::new(),
+                seen: 0,
+            });
+        }
+        true
     }
 
     /// Run a turn that answers the person's messages since the agent last spoke.
@@ -754,6 +804,8 @@ mod tests {
         text: Arc<Mutex<Vec<String>>>,
         seen: Arc<Mutex<Vec<TurnRequest>>>,
         wait: bool,
+        /// The session it opens ahead of a turn, when it keeps agents.
+        ahead: Option<String>,
     }
 
     impl Agent {
@@ -800,9 +852,56 @@ mod tests {
             }
             Ok(self.replies.lock().unwrap().pop().unwrap_or_default())
         }
+        async fn open_ahead(&self, _req: TurnRequest) -> Option<String> {
+            self.ahead.clone()
+        }
         fn for_parallel(&self) -> Box<dyn AgentConnector> {
             Box::new(self.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn a_prepared_agent_is_the_one_the_first_turn_uses() {
+        // A connector that keeps no agents prepares nothing.
+        let plain = Agent::answering(&[("s1", "Hello.")]);
+        assert_eq!(chat(Role::Read).prepare(&plain).await, None);
+
+        let mut agent = Agent::answering(&[("s7", "Hello."), ("s7", "Yes.")]);
+        agent.ahead = Some("s7".into());
+        let mut chat = chat(Role::Read);
+        let prepared = chat.prepare(&agent).await.unwrap();
+        assert!(chat.adopt(prepared.clone()));
+        assert_eq!(chat.session_id(), Some("s7"));
+        say(&mut chat, &agent, "Hi").await;
+        let sent = agent.requests();
+        // The turn resumes the prepared session, and still carries everything:
+        // the session has been told nothing.
+        assert_eq!(sent[0].resume_session_id.as_deref(), Some("s7"));
+        assert!(sent[0].prompt.contains("You help plan.") && sent[0].prompt.contains("Hi"));
+        let short = sent[0].continuation_prompt.clone().unwrap();
+        assert!(
+            short.contains("You help plan.") && short.contains("Hi"),
+            "{short}"
+        );
+
+        // Prepared again, it is the same session, and nothing is said twice.
+        let again = chat.prepare(&agent).await.unwrap();
+        assert!(chat.adopt(again));
+        say(&mut chat, &agent, "Sure?").await;
+        assert_eq!(
+            agent.requests()[1].continuation_prompt.as_deref(),
+            Some("Sure?")
+        );
+
+        // A conversation that moved on does not take what was prepared before.
+        assert!(!chat.adopt(prepared));
+        chat.choose(Choice::agent("codex"));
+        let late = Prepared {
+            was: None,
+            agent: "claude".into(),
+            session: "s9".into(),
+        };
+        assert!(!chat.adopt(late));
     }
 
     fn chat(role: Role) -> Chat {

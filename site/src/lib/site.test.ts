@@ -11,7 +11,7 @@ test("pages carry the share card and an x-default alternate", () => {
   expect(meta["og:type"]).toBe("website");
   expect(meta["og:locale:alternate"]).toBe("pt_BR");
   const xDefault = head.links.find((l) => l.hrefLang === "x-default");
-  expect(xDefault?.href).toBe("https://www.getkoi.dev/preco");
+  expect(xDefault?.href).toBe("https://koi.hypolabs.co/preco");
 });
 
 test("structured data is valid JSON and cannot close its script tag", () => {

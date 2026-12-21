@@ -49,7 +49,7 @@ Se o seu agente de código já está instalado, cole isto nele:
 
 <InstallPrompt />
 
-O agente lê [o guia de instalação](https://www.getkoi.dev/install.md), roda o instalador e o `koi setup --yes`, confere o resultado com `koi doctor` e conta o que instalou. Ele instala a skill Junji em todos os agentes que encontrar e deixa o Yokai de fora; `koi setup --yes` adiciona o Yokai depois. Reinicie o agente em seguida para ele carregar a skill.
+O agente lê [o guia de instalação](https://koi.hypolabs.co/install.md), roda o instalador e o `koi setup --yes`, confere o resultado com `koi doctor` e conta o que instalou. Ele instala a skill Junji em todos os agentes que encontrar e deixa o Yokai de fora; `koi setup --yes` adiciona o Yokai depois. Reinicie o agente em seguida para ele carregar a skill.
 
 Os passos abaixo fazem o mesmo à mão, com todas as escolhas.
 
@@ -158,9 +158,9 @@ O `koi update` instala a versão mais nova do `koi` e do `yokai`, a mesma para o
 - Ele não mexe nos agentes. O `koi agents update` atualiza os que o koi instalou, e o `koi doctor` avisa quando um deles tem versão nova.
 - Enquanto o Koi estiver em alpha, beta ou release candidate, ele segue as pré-versões.
 
-O `koi update` lê a versão mais nova em `getkoi.dev` e baixa os instaladores da release no GitHub. Não precisa de conta no GitHub nem de token.
+O `koi update` lê a versão mais nova em `koi.hypolabs.co` e baixa os instaladores da release no GitHub. Não precisa de conta no GitHub nem de token.
 
-Se o `getkoi.dev` estiver fora do ar, ele consulta a API do GitHub. Sem token, o GitHub aceita 60 requisições por hora por endereço IP, e um endereço compartilhado (escritório, VPN, NAT da operadora) pode esgotar esse limite. Só nesse caso, o `koi update` usa um token quando encontra um:
+Se o `koi.hypolabs.co` estiver fora do ar, ele consulta a API do GitHub. Sem token, o GitHub aceita 60 requisições por hora por endereço IP, e um endereço compartilhado (escritório, VPN, NAT da operadora) pode esgotar esse limite. Só nesse caso, o `koi update` usa um token quando encontra um:
 
 - `GITHUB_TOKEN` ou `GH_TOKEN`. O repositório é público, então o token não precisa de escopos.
 - Senão, o token com que a [GitHub CLI](https://cli.github.com) está logada (`gh auth login`).
@@ -228,7 +228,7 @@ Problemas para instalar o agente ou fazer login nele estão em [Configurar o age
 | --- | --- | --- |
 | `koi: command not found` ou `yokai: command not found` | A pasta de instalação não está no `PATH` | Adicione `~/.cargo/bin` (onde o instalador de shell coloca os dois) ao `PATH`, ou rode o instalador de novo. O `koi doctor` também aponta uma cópia antiga que vem antes no `PATH` |
 | `koi doctor`: `yokai` diferente do koi | Os dois binários vêm de releases diferentes | `koi update` instala a mesma release dos dois |
-| `koi update`: o GitHub recusou a consulta de releases | O `getkoi.dev` estava fora do ar, então o koi consultou a API do GitHub, que sem token aceita 60 requisições por hora por endereço IP | Rode `koi update` de novo mais tarde, ou entre com `gh auth login`, ou defina `GITHUB_TOKEN` ou `GH_TOKEN` |
+| `koi update`: o GitHub recusou a consulta de releases | O `koi.hypolabs.co` estava fora do ar, então o koi consultou a API do GitHub, que sem token aceita 60 requisições por hora por endereço IP | Rode `koi update` de novo mais tarde, ou entre com `gh auth login`, ou defina `GITHUB_TOKEN` ou `GH_TOKEN` |
 | Doctor: skill `junji` não instalada | O doctor não achou a skill nas pastas de skills do agente | Rode `koi setup`. A skill auxiliar `yokai` é opcional |
 | O `koi agents install` recusa um agente `uvx` | O koi ainda não consegue conferir pacotes Python | Instale o agente você mesmo e coloque o binário dele no `PATH` |
 | Doctor: `update available … koi agents update <nome>` | O registry em cache tem uma versão mais nova que a instalada pelo koi | Rode `koi agents update <nome>` quando quiser. Uma execução nunca atualiza sozinha |

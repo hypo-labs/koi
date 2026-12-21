@@ -1,6 +1,6 @@
 import { languages, paths, translatePath, type Language } from "./i18n.ts";
 export * from "./i18n.ts";
-export const origin = "https://www.getkoi.dev";
+export const origin = "https://koi.hypolabs.co";
 export const repo = "https://github.com/getkoi/koi";
 export const author = "Matheus P. Silva";
 // The Author tab and every byline lead to the author's own site.
@@ -168,7 +168,7 @@ export const structured = {
       "@type": "WebSite",
       "@id": origin + "/#website",
       name: "Koi",
-      alternateName: "getkoi.dev",
+      alternateName: "koi.hypolabs.co",
       url: origin + "/",
       inLanguage: languages[lang],
       publisher: { "@id": origin + "/#organization" },

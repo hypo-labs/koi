@@ -19,7 +19,7 @@ keeps no prompts or code and sends no telemetry, but it does not filter your env
 secrets in what the agent writes. Choosing where it runs, scoping credentials, reviewing commits and
 running a secret scanner in your gate and CI stay with you. The full list, and what koi does and
 does not do, is on the site's
-[Security and privacy](https://www.getkoi.dev/en/docs/koi/security) page.
+[Security and privacy](https://koi.hypolabs.co/en/docs/koi/security) page.
 
 ## Scope
 

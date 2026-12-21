@@ -7,9 +7,9 @@ already guarantees. A fresh process is a clean context window, so state transfer
 `.koi/run/`, never through a resumed conversation.
 
 The shipped driver is **yokai**. Point the user at it before writing a custom one:
-[run](https://www.getkoi.dev/en/docs/yokai/run),
-[Plan → Build → Seal](https://www.getkoi.dev/en/docs/architecture/build-loop),
-[recovery](https://www.getkoi.dev/en/docs/architecture/recovery). It needs only the repository
+[run](https://koi.hypolabs.co/en/docs/yokai/run),
+[Plan → Build → Seal](https://koi.hypolabs.co/en/docs/architecture/build-loop),
+[recovery](https://koi.hypolabs.co/en/docs/architecture/recovery). It needs only the repository
 files (the copied METHOD and CONTEXT are binding), not this skill.
 
 ## Precondition

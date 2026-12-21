@@ -15,7 +15,7 @@ use std::{
 };
 
 /// The release list the koi site serves: GitHub's list, cut down to the fields read here.
-pub const RELEASES_URL: &str = "https://www.getkoi.dev/releases.json";
+pub const RELEASES_URL: &str = "https://koi.hypolabs.co/releases.json";
 /// GitHub's release list for getkoi/koi (newest first; prereleases included).
 pub const RELEASES_API: &str = "https://api.github.com/repos/getkoi/koi/releases?per_page=20";
 /// Names another release list (a mirror, a test server) to read instead of both.

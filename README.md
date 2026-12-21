@@ -12,7 +12,7 @@ ready to try.
 - **Yokai** (optional) drives the phases on its own, in a terminal, on a server or in CI, and
   verifies each result on disk.
 
-Free forever and open source. **Docs: [getkoi.dev](https://www.getkoi.dev)**
+Free forever and open source. **Docs: [koi.hypolabs.co](https://koi.hypolabs.co)**
 
 ## Install
 
@@ -32,7 +32,7 @@ koi doctor   # check the install
 Or let your coding agent do it. Paste this prompt into it:
 
 ```text
-Install koi on this machine: read https://www.getkoi.dev/install.md and follow it.
+Install koi on this machine: read https://koi.hypolabs.co/install.md and follow it.
 ```
 
 ## Use
@@ -49,25 +49,25 @@ In your project, inside your coding agent:
 To let the rest run on its own, use `/junji goal`, or `yokai setup` and then `yokai` in a
 terminal. Yokai uses the agent's ACP binary from your `PATH`, or one you install from the ACP
 registry with `koi agents install <name>`; a run never downloads an agent. See
-[Set up an agent](https://www.getkoi.dev/en/docs/koi/agents#where-yokai-finds-the-agent). Tori, the connector inside Yokai, speaks stable
+[Set up an agent](https://koi.hypolabs.co/en/docs/koi/agents#where-yokai-finds-the-agent). Tori, the connector inside Yokai, speaks stable
 ACP v1 with the agent and keeps nothing but a session handle. See
-[Tori, the connector](https://www.getkoi.dev/en/docs/architecture/tori).
+[Tori, the connector](https://koi.hypolabs.co/en/docs/architecture/tori).
 
 **Be aware:** the agent acts without asking for confirmation. Koi is built for unattended runs;
 your sensors and Git are the safety net. koi does not filter secrets: the agents are reminded to keep
 credentials out of commits, but a secret scanner in your gate and CI is yours to run. See
-[Security and privacy](https://www.getkoi.dev/en/docs/koi/security).
+[Security and privacy](https://koi.hypolabs.co/en/docs/koi/security).
 
 ## Learn more
 
-- [First run](https://www.getkoi.dev/en/guides/first-run)
-- [A whole Junji run](https://www.getkoi.dev/en/guides/junji-run)
-- [Run on its own](https://www.getkoi.dev/en/docs/koi/autonomous)
-- [Security and privacy](https://www.getkoi.dev/en/docs/koi/security)
-- [Set up an agent](https://www.getkoi.dev/en/docs/koi/agents)
-- [Tori, the connector](https://www.getkoi.dev/en/docs/architecture/tori)
-- [Yokai](https://www.getkoi.dev/en/docs/yokai)
-- [Command cheatsheet](https://www.getkoi.dev/en/docs/koi/cheatsheet)
+- [First run](https://koi.hypolabs.co/en/guides/first-run)
+- [A whole Junji run](https://koi.hypolabs.co/en/guides/junji-run)
+- [Run on its own](https://koi.hypolabs.co/en/docs/koi/autonomous)
+- [Security and privacy](https://koi.hypolabs.co/en/docs/koi/security)
+- [Set up an agent](https://koi.hypolabs.co/en/docs/koi/agents)
+- [Tori, the connector](https://koi.hypolabs.co/en/docs/architecture/tori)
+- [Yokai](https://koi.hypolabs.co/en/docs/yokai)
+- [Command cheatsheet](https://koi.hypolabs.co/en/docs/koi/cheatsheet)
 
 ## Contributing
 

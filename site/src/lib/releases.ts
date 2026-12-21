@@ -51,7 +51,7 @@ export async function releasesResponse(
     const upstream = await get(releasesApi, {
       headers: {
         accept: "application/vnd.github+json",
-        "user-agent": "getkoi.dev",
+        "user-agent": "koi.hypolabs.co",
         "x-github-api-version": "2022-11-28",
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },

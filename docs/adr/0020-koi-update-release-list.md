@@ -15,7 +15,7 @@ without the API.
 
 ## Decision
 
-1. **The site serves the release list.** `https://www.getkoi.dev/releases.json` answers with GitHub's
+1. **The site serves the release list.** `https://koi.hypolabs.co/releases.json` answers with GitHub's
    release list for getkoi/koi, cut down to `tag_name`, `draft`, `prerelease` and each asset's
    `name`. The route asks GitHub with the site's own `GITHUB_TOKEN`, and the CDN keeps the answer
    for five minutes, then serves the old one while it fetches a new one. A failed lookup is a 502
@@ -36,7 +36,7 @@ without the API.
 
 ## Consequences
 
-- An update depends on getkoi.dev being up; when it is not, the update behaves as it did before
+- An update depends on koi.hypolabs.co being up; when it is not, the update behaves as it did before
   this decision.
 - The site needs a `GITHUB_TOKEN` in its hosting environment. Without one the route still works,
   from the host's shared addresses, and can be refused.

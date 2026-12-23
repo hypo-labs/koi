@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.0-alpha.20](https://github.com/hypo-labs/koi/compare/v1.0.0-alpha.19...v1.0.0-alpha.20) (2026-12-23)
+
+
+### Features
+
+* **site:** make koi.hypolabs.co the main address ([#188](https://github.com/hypo-labs/koi/issues/188)) ([9598152](https://github.com/hypo-labs/koi/commit/9598152ecab75f673efdd8a69a82fadaaa8b5fb3))
+* **yokai:** conversations that work together: members, tasks and a room ([#190](https://github.com/hypo-labs/koi/issues/190)) ([cd84dae](https://github.com/hypo-labs/koi/commit/cd84dae4fe2ed970c0f3cfcdec5f374fdfe5b486))
+
 ## [1.0.0-alpha.19](https://github.com/hypo-labs/koi/compare/v1.0.0-alpha.18...v1.0.0-alpha.19) (2026-12-20)
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "koi-board"
-version = "1.0.0-alpha.19"
+version = "1.0.0-alpha.20"
 publish = false
 edition = "2021"
 description = "The JSON board (.koi/run/BOARD.json): status, one-step moves and locked atomic edits. Shared by koi and yokai."

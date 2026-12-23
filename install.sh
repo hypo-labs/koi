@@ -5,7 +5,7 @@
 # Most people should install a release instead:
 #
 #   curl --proto '=https' --tlsv1.2 -LsSf \
-#     https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.19/koi-installer.sh | sh  # x-release-please-version
+#     https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.20/koi-installer.sh | sh  # x-release-please-version
 #   koi setup                                       # skills (and yokai) at the same version
 #
 # This script runs `cargo install`, which compiles release builds into cargo's
@@ -54,7 +54,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   # x-release-please-start-version
   cat >&2 <<EOT
 ✗ cargo not found. Install Rust (https://rustup.rs), or install a release:
-    curl --proto '=https' --tlsv1.2 -LsSf https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.19/koi-installer.sh | sh
+    curl --proto '=https' --tlsv1.2 -LsSf https://github.com/getkoi/koi/releases/download/v1.0.0-alpha.20/koi-installer.sh | sh
 EOT
   # x-release-please-end
   exit 1

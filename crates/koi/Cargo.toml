@@ -1,6 +1,6 @@
 [package]
 name = "koi"
-version = "1.0.0-alpha.19"
+version = "1.0.0-alpha.20"
 edition = "2021"
 description = "Install, update and check koi: the junji skill, the yokai driver, and the JSON board tool."
 license = "MIT"

@@ -288,6 +288,8 @@ running.end(kept.id);
 
 `running.stop(id)` para uma, `stop_all()` todas (chame quando o programa fechar), e `at_work()` lista as que devem aparecer como ocupadas.
 
+Para dar um trabalho a cada conversa e deixar uma delas iniciar as outras, siga com [Fazer conversas trabalharem juntas](/guias/build-a-team).
+
 ## O que a biblioteca não faz
 
 - **Não dá ao agente ferramentas do seu programa que respondam dentro de um turno.** Os comandos são lidos da resposta, e os resultados chegam ao agente no turno seguinte.

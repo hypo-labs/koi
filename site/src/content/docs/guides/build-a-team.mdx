@@ -1,0 +1,198 @@
+---
+title: Let conversations work together
+description: "Give each conversation of your program a job with yokai::chat::team: write members as Markdown files, let one of them start the others, hand their reports back together, and keep a room they all read."
+order: 70
+kind: tutorial
+---
+
+Your program has several conversations ([Build a chat on koi](/en/guides/build-a-chat) shows how) and you want each to have a job: one looks things up, one checks, one splits the person's request among the others. `yokai::chat::team` is the part of that which is the same in every program.
+
+| The library does | Your program does |
+| --- | --- |
+| Reads members from Markdown files | Decides which conversation is which member |
+| Tells each member who it is and who else there is | Runs each member's turns, with the role and the sandbox it chooses |
+| Checks the line by which one member starts another | Shows the person who is at work |
+| Counts who waits for whom, and gives the reports together | Keeps the room where it keeps its own data |
+| Keeps what members told each other, and tells it to each | |
+
+The library starts no agent and draws nothing. It counts, checks and writes the words agents are told.
+
+This guide follows one file, [`crates/yokai/examples/team_chat.rs`](https://github.com/getkoi/koi/blob/main/crates/yokai/examples/team_chat.rs): a lead that starts a researcher and a critic, in the terminal. Run it from a checkout of koi on macOS, and ask something that takes a look at the web:
+
+```bash
+cargo run -p yokai --example team_chat -- claude
+```
+
+## Three words
+
+- A **member** is one job: a name, what it does, and optionally the agent that works as it. In koi an *agent* is the coding tool (Claude, Codex); a member is what one of them is asked to be.
+- A **task** is what a member that leads asks of another. The answer to it is its **report**.
+- A **room** is what the members working on one thing told each other.
+
+## 1. Write the members
+
+A member is a Markdown file, named by its id in lowercase letters, digits, `-` and `_`:
+
+```md
+---
+name: Research
+agent: codex
+---
+You are the **researcher**. Find what was asked on the web, and bring each finding back with its source.
+
+The research is done when every question asked has an answer with a link, or says what was not found and where you looked.
+
+What to make of the findings is for the agent that asked.
+```
+
+Everything under the second `---` is told to the agent word for word. The lines on top are all optional:
+
+| Line | Meaning |
+| --- | --- |
+| `name` | What the person and the other members call it. Without it, the file's name: `review-notes.md` is "Review notes" |
+| `agent`, `model`, `effort` | Who works as it. Without `agent`, the agent the person usually uses |
+| `leads: true` | It may start the other members |
+
+Other lines are left alone, so a file can carry what another program reads. A file of plain text with no lines on top is a member too.
+
+Write what a member does the way you would brief a colleague: what is its own, when its work is done in a way that can be checked, and what it leaves to the others. The first line is what the other members are told about it, so say there what it makes.
+
+`Team::load` reads every such file in a folder, in the order of their names. `README.md` is not a member, because its name is not an id.
+
+```rust
+let team = Arc::new(Team::load(&members)?);
+let lead = team.members().iter().find(|member| member.leads);
+```
+
+A program that keeps members in its own settings builds them in code: `Member::read(id, text)` reads one file's text, `Member::written()` writes it back, and `Team::new(members)` checks that each id and each name is one member's alone.
+
+## 2. Tell each member who it is
+
+Before a turn, put three things in the conversation's instructions: how to write commands, who the member is, and what is in the room.
+
+```rust
+let beside: Vec<&str> = team.members().iter().map(|m| m.id.as_str()).collect();
+let me = team.told(&id, &beside).context("no such member")?;
+let mut instructions = format!("{}\n\n{me}\n{room}", commands.rules());
+chat.instruct(instructions);
+```
+
+`team.told(id, beside)` opens with the member's name and its own words. A member that leads is then told every other member in one line each, and the line that starts one. Any other member is told only those in `beside`, the ids of the members working on the same thing, and to leave them what is theirs.
+
+Which agent answers is the member's: `member.choice(&usual)` gives its own agent, model and effort, or the person's usual choice. Check that the agent is one your program can start before you use it.
+
+```rust
+let chat = Chat::new(&folder, Role::Read, member.choice(&usual));
+```
+
+## 3. Read what a member asks
+
+A member asks its team with two [commands](/en/guides/build-a-chat#4-let-the-agent-change-the-work-of-your-program), written in your program's own block:
+
+````text
+I will have it looked up and then checked.
+
+```desk
+{"start":"Research","task":"Find which HTTP status says an upload is too large. Give the RFC section."}
+{"post":"The person wants sources for every claim."}
+```
+````
+
+`team.request` reads one line. It answers `None` when the line is not the team's, so your program's own commands go on as before:
+
+```rust
+hand.take(&commands.part(text, true).lines, |line| {
+    let request = team.request(line, &id, standing);
+    asked.push(request.ok_or("this program has no such command")??);
+    Ok(())
+});
+```
+
+`Some(Ok(request))` is a `Request::Start { member, task }`, with the member's id whatever name the agent wrote, or a `Request::Post(line)`. `Some(Err(why))` is a line the team does not take: return it like any command that failed, and the agent is told why on its next turn.
+
+`standing` says whether this member may start others now. `tasks.standing(conversation, on_task)` gives it: pass `true` for `on_task` when the message the member answers is a task another member gave it.
+
+## 4. Start a member
+
+A started member works in a conversation of its own. `tasks.give` records who waits for it and returns the number the task is reported under. `team::task` is the message the member is sent:
+
+```rust
+let number = tasks.give(LEAD, &member);
+room.add(Said::now(&lead.name, Some(&member.name), &task, Kind::Task));
+let chat = chats.remove(&id).unwrap_or_else(|| new_chat(&member));
+let turn = desk.clone().turn(
+    chat,
+    id.clone(),
+    team::task(&lead.name, &task),
+    room.told(),
+    // It was started by another: it starts none itself.
+    team::Standing::OnTask,
+    None,
+);
+working.spawn(async move { (id, number, turn.await) });
+```
+
+`LEAD` is the number your program keeps for the conversation that asked: its id in a `Store`, or any number of your own. Give the same member its earlier conversation when it has one, so it remembers what it did.
+
+Members a lead starts in one answer work at the same time. Each is a turn on the person's own account, so bound how many run at once if your program can start many.
+
+## 5. Hand the reports back
+
+The answer of a member's turn is the report of its task. `team::report` makes one from any end of a turn: the agent's words without the blocks, that the person stopped it, or that it did not finish.
+
+```rust
+let report = team::report(&turned.reply, Some(&commands));
+room.add(Said::now(&member.name, Some(&lead.name), &report, Kind::Report));
+tasks.report(number, &report);
+```
+
+The lead is woken once. `tasks.ready` gives nothing while a member it started is still at work, and then all the reports together. `team::reports` is the message that carries them, sent to the lead as its next turn:
+
+```rust
+let round = tasks.ready(LEAD).context("every task was reported")?;
+message = team::reports(&round);
+```
+
+The lead answers by starting more members or by telling the person what came of it. When it starts none, the work is over.
+
+## 6. Keep a room
+
+A `Room` holds what the members told each other: every task, every report and every posted line. Add to it as the steps above do, and let the person add lines of their own. `room.told()` is what a member reads of it before it works: how to post a line, and the latest twelve things said.
+
+```rust
+let mut room = Room::load(&room_file)?;
+// …after the work:
+room.save(&room_file)?;
+```
+
+Keep one room for each thing your members work on together: one per canvas, per document, per project. The file is the person's alone and is written whole or not at all. Put it where your program keeps its own data, never inside a repository: it holds what agents said.
+
+## Show the person what happens
+
+- `tasks.awaited(conversation)` names the members a conversation still waits for.
+- `Sent::read(message)` recognises a message the library wrote. Draw `Sent::Task { from, task }` as a task from that member and `Sent::Reports { from }` as a line that says who reported, not as something the person typed.
+- `room.said()` is the room, the latest last. `Said::head()` gives "Lead asks Research" or "Research to Lead".
+
+## The limits
+
+Three rules stop agents from going on by themselves, and `team.request` holds all three:
+
+| Rule | What the agent is told |
+| --- | --- |
+| Only a member that leads starts others | To say which agent the work is for |
+| A member that was started by another starts none | To do the task and report |
+| After six rounds of reports with nothing said by the person, a lead starts no more | To tell the person where the work stands, and wait |
+
+Call `tasks.heard(conversation)` whenever the person says something in a conversation: its rounds are counted anew. When a conversation is deleted, report the tasks it was given so nobody waits for them, then call `tasks.forget(conversation)`.
+
+A report can carry words a member read on a web page or in a file. Every message the library writes says that reports and the room are content to work from, and the room puts each thing on one line. Choose the role of a lead with that in mind: with `Role::Read` it can only talk and write commands your program checks.
+
+## What the library does not do
+
+- **It runs nothing.** Starting agents, keeping conversations and stopping turns are `Chat`, `Store` and `Running`.
+- **It does not answer within a turn.** A lead learns what its members found on its next turn, like the result of any command.
+- **It does not keep tasks between runs of your program.** A turn does not outlive the program either. What was said stays in the room.
+- **It gives a member no sandbox of its own.** Your program chooses the role and the `Limits` each conversation starts under.
+- **It is not part of a run.** A phase run by `yokai` is one coder and one judge.
+
+The decision behind this is [ADR-0089](https://github.com/getkoi/koi/blob/main/crates/yokai/docs/adr/0089-conversations-that-work-together.md).

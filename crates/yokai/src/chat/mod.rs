@@ -20,7 +20,9 @@
 //!
 //! For a program that puts a chat beside its own work (ADR-0085): a message can
 //! bring [`Picture`]s; [`commands`] lets the agent act on the program;
-//! [`confine`] keeps a read role to reading; [`store`] keeps many conversations.
+//! [`confine`] keeps a read role to reading; [`store`] keeps many conversations;
+//! [`team`] lets one conversation start others and all of them share a room
+//! (ADR-0089).
 //!
 //! A `Chat` writes no file of its own. It is `Serialize`/`Deserialize`, so a
 //! caller can keep it between runs where it likes. For a write role it takes a
@@ -31,6 +33,7 @@ pub mod commands;
 pub mod confine;
 pub mod diagnose;
 pub mod store;
+pub mod team;
 pub mod thread;
 
 pub use artifacts::{Artifact, Change};

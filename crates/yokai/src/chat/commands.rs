@@ -17,7 +17,8 @@
 //! [`Commands`] says this to the agent ([`Commands::rules`]) and takes an answer
 //! apart ([`Commands::part`]): what is said to the person, and the lines. It
 //! reads an answer that is still being written, so a program can carry lines out
-//! as they arrive. [`Hand`] remembers which lines were carried out, runs each one
+//! as they arrive. A block may open at the end of a line of words: agents that
+//! speak before they work send it so. [`Hand`] remembers which lines were carried out, runs each one
 //! once, and keeps what could not be done so the agent is told in the next turn.
 //!
 //! What a command means, and whether it is allowed, is the program's: a line is
@@ -121,9 +122,35 @@ impl Commands {
             if whole && bare.starts_with('{') {
                 parted.lines.push(bare.trim_end_matches(',').to_string());
             }
+        } else if let Some(at) = self.joined(open, line, whole) {
+            // Words, then the mark: the words are said, and the block opens.
+            // While the line may still grow, what may become the mark waits.
+            parted.said.push_str(line[..at].trim_end());
+            parted.said.push('\n');
+            *inside = whole;
         } else {
             parted.said.push_str(line);
         }
+    }
+
+    /// Where a block opens at the end of a line of words (`Done.```canvas`). An
+    /// agent that says something, works, and then writes its block sends two
+    /// pieces, and they arrive as one line. Only the mark alone ends a line
+    /// this way: a mark in the middle of a sentence is words, and so is one
+    /// inside a longer run of backticks. For a line that is not `whole`, where
+    /// its end may become the mark.
+    fn joined(&self, open: &str, line: &str, whole: bool) -> Option<usize> {
+        let end = line.trim_end();
+        let most = match whole {
+            true => open.len(),
+            false => open.len().min(end.len()),
+        };
+        let least = if whole { open.len() } else { 1 };
+        (least..=most).rev().find_map(|long| {
+            let at = end.len().checked_sub(long).filter(|at| *at > 0)?;
+            let mark = end.is_char_boundary(at) && open.starts_with(&end[at..]);
+            (mark && !end[..at].ends_with('`')).then_some(at)
+        })
     }
 
     /// Whether a line opens this block: its mark, alone or before a space (some
@@ -318,6 +345,45 @@ mod tests {
             assert!(!parted.said.contains("```c"), "at {end}: {:?}", parted.said);
             assert!(!parted.said.contains("add"), "at {end}: {:?}", parted.said);
         }
+    }
+
+    /// An agent that speaks before it works sends its block joined to those
+    /// words. The block is carried out all the same.
+    #[test]
+    fn a_block_that_opens_at_the_end_of_a_line_of_words_is_read() {
+        const JOINED: &str = "I looked.```canvas\n{\"add\":\"rect\"}\n```\nDone.";
+        let parted = canvas().part(JOINED, true);
+        assert_eq!(parted.lines, vec![r#"{"add":"rect"}"#]);
+        assert_eq!(parted.said, "I looked.\nDone.");
+        // As it is written: no half line, and the mark never shows as words.
+        for end in 0..=JOINED.len() {
+            let parted = canvas().part(&JOINED[..end], false);
+            assert!(parted.lines.len() <= 1, "at {end}");
+            assert!(!parted.said.contains('`'), "at {end}: {:?}", parted.said);
+            assert!(!parted.said.contains("add"), "at {end}: {:?}", parted.said);
+        }
+        let mut reader = canvas().reader();
+        for end in 1..=JOINED.len() {
+            let over = end == JOINED.len();
+            assert_eq!(
+                reader.read(&JOINED[..end], over),
+                canvas().part(&JOINED[..end], over),
+                "at {end}"
+            );
+        }
+        // A mark in a sentence, of a longer name or in a longer run is words.
+        for words in [
+            "Write it in a ```canvas block.\n{\"add\":\"rect\"}",
+            "See.```canvases\n{\"add\":\"rect\"}",
+            "See.````canvas\n{\"add\":\"rect\"}\n````",
+        ] {
+            let parted = canvas().part(words, true);
+            assert!(parted.lines.is_empty(), "{words}");
+            assert_eq!(parted.said, words);
+        }
+        // Words that end in the start of some code are said whole once it is not the mark.
+        assert_eq!(canvas().part("Use `", false).said, "Use");
+        assert_eq!(canvas().part("Use `x` here", false).said, "Use `x` here");
     }
 
     #[test]

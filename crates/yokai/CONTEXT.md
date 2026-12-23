@@ -168,7 +168,32 @@ _Avoid_: attachment, screenshot (one kind of picture)
 **Command**:
 One line of JSON an agent writes, in a fenced block the program names, to ask the program it talks
 through to do something. The program checks it and carries it out, or says back why not (ADR-0085).
+Two commands are the team's: `start` and `post` (ADR-0089).
 _Avoid_: tool call (the agent's own tools, reported by ACP), action
+
+**Member**:
+One job among the conversations of a program: a name, what it does, and optionally the agent that
+works as it, kept as a Markdown file (`yokai::chat::team`, ADR-0089). A member that *leads* starts
+the others; a member that was started starts none.
+_Avoid_: agent (the external coding tool; one works as a member), persona, role (a chat's read or
+write role), subagent (the agent's own, ADR-0077), orchestrator (say the member that leads)
+
+**Team**:
+The members a program offers, read from a folder or built in code (ADR-0089). Chat only: a run has
+no team.
+_Avoid_: swarm (the removed Build fan-out, ADR-0062), crew
+
+**Task**:
+What a member that leads asks of another with a `start` command. The program runs it in a
+conversation of that member's own; the answer of that turn is its **report**. A lead is sent the
+reports of all it started together, once the last is in (ADR-0089).
+_Avoid_: phase, card (junji's units), job, delegation
+
+**Room**:
+What the members working on one thing told each other: tasks, reports and lines posted for all.
+Each member is told the latest of it before it works, as content and never as instructions
+(ADR-0089).
+_Avoid_: channel, thread (what happened in one chat), transcript (what one agent is told)
 
 **Confined agent**:
 An agent started inside the macOS sandbox for a read role: it writes only its own state, reads only
